@@ -232,6 +232,11 @@ def test_requirement_filter_normalizes_code():
     assert filters.code == "A.5.1"
 
 
+def test_requirement_filter_rejects_blank_code():
+    with pytest.raises(ValidationError):
+        ComplianceRequirementFilter(code="   ")
+
+
 def test_response_requires_timezone_aware_timestamps():
     aware = datetime(2026, 1, 1, tzinfo=UTC)
     payload = {
@@ -252,6 +257,9 @@ def test_response_requires_timezone_aware_timestamps():
     naive = datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None)
     with pytest.raises(ValidationError):
         ComplianceRequirementResponse(**{**payload, "created_at": naive})
+    # a missing timestamp is a validation error, never an AttributeError
+    with pytest.raises(ValidationError):
+        ComplianceRequirementResponse(**{**payload, "created_at": None})
     response = ComplianceRequirementResponse(**payload)
     assert response.created_at == aware
     assert response.framework_name is None

@@ -422,7 +422,7 @@ class ComplianceFrameworkResponse(BaseModel):
     @field_validator("created_at", "updated_at", mode="before")
     @classmethod
     def _require_timezone(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
+        if value is not None and value.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
         return value
 
@@ -447,7 +447,7 @@ class ComplianceFrameworkVersionResponse(BaseModel):
     @field_validator("created_at", "updated_at", mode="before")
     @classmethod
     def _require_timezone(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
+        if value is not None and value.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
         return value
 
@@ -469,7 +469,7 @@ class ComplianceRequirementSectionResponse(BaseModel):
     @field_validator("created_at", "updated_at", mode="before")
     @classmethod
     def _require_timezone(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
+        if value is not None and value.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
         return value
 
@@ -504,7 +504,7 @@ class ComplianceRequirementResponse(BaseModel):
     @field_validator("created_at", "updated_at", mode="before")
     @classmethod
     def _require_timezone(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
+        if value is not None and value.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
         return value
 
@@ -623,7 +623,9 @@ class ComplianceRequirementFilter(BaseModel):
     def _normalize_filter_code(cls, value: object) -> object:
         if isinstance(value, str):
             normalized = value.strip().upper()
-            return None if normalized == "" else normalized
+            if normalized == "":
+                raise ValueError("code must not be blank")
+            return normalized
         return value
 
     @field_validator("status", "applicability", "priority", mode="before")
