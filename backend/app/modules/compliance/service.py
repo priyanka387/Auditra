@@ -1,4 +1,5 @@
-"""Compliance Framework service (RF-05): CRUD, lifecycle, tenant isolation, audit.
+"""Compliance Framework & Requirement services (RF-05): CRUD, lifecycle, tenant
+isolation, audit.
 
 Follows the RF-01/RF-03/RF-04 pattern: tenant-scoped entity lookups
 (unknown and cross-tenant ids are indistinguishable 404s), the state
@@ -29,12 +30,20 @@ from app.modules.compliance.errors import (
     ComplianceError,
     ComplianceFrameworkNotFoundError,
     ComplianceFrameworkVersionNotFoundError,
+    ComplianceRequirementSectionNotEmptyError,
+    ComplianceRequirementSectionNotFoundError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
+    DuplicateComplianceRequirementSectionError,
     InvalidComplianceFrameworkStatusError,
     InvalidComplianceFrameworkVersionStatusError,
+    InvalidComplianceRequirementSectionError,
 )
-from app.modules.compliance.models import ComplianceFramework, ComplianceFrameworkVersion
+from app.modules.compliance.models import (
+    ComplianceFramework,
+    ComplianceFrameworkVersion,
+    ComplianceRequirementSection,
+)
 from app.modules.compliance.schemas import (
     ComplianceFrameworkCreate,
     ComplianceFrameworkFilter,
@@ -42,6 +51,9 @@ from app.modules.compliance.schemas import (
     ComplianceFrameworkVersionCreate,
     ComplianceFrameworkVersionFilter,
     ComplianceFrameworkVersionUpdate,
+    ComplianceRequirementSectionCreate,
+    ComplianceRequirementSectionFilter,
+    ComplianceRequirementSectionUpdate,
 )
 
 logger = logging.getLogger("auditra.compliance")
@@ -70,6 +82,17 @@ def version_audit_state(version: ComplianceFrameworkVersion) -> dict:
         "effective_date": version.effective_date,
         "retirement_date": version.retirement_date,
         "description": version.description,
+    }
+
+
+def section_audit_state(section: ComplianceRequirementSection) -> dict:
+    """Governance-relevant projection of a requirement section for audit state."""
+    return {
+        "framework_version_id": section.framework_version_id,
+        "parent_section_id": section.parent_section_id,
+        "code": section.code,
+        "name": section.name,
+        "sort_order": section.sort_order,
     }
 
 
@@ -432,6 +455,290 @@ class ComplianceFrameworkService:
                 "tenant_id": str(self.tenant_id),
                 "version": version.version,
                 "status": version.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+
+class ComplianceRequirementService:
+    """The RF-05 requirement catalog: the per-version section tree and,
+    from Task 7, the requirements that hang off it.
+
+    Authorization is tenant isolation plus validation (Ruling 3): every
+    lookup is tenant-scoped, and references into another framework
+    version — or another tenant — collapse into one indistinguishable 400
+    (Ruling 9) so the response never leaks existence.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        request_id: str | None = None,
+        actor: str | None = None,
+        source: str = "api",
+    ) -> None:
+        self.db = db
+        self.tenant_id = tenant_id
+        self.request_id = request_id
+        self.actor = actor
+        self.audit = AuditService(db, tenant_id, request_id=request_id, actor=actor, source=source)
+
+    # --- sections -------------------------------------------------------------
+
+    def create_section(
+        self,
+        framework_version_id: UUID,
+        payload: ComplianceRequirementSectionCreate,
+    ) -> ComplianceRequirementSection:
+        # The version lookup is the tenant choke point: unknown and
+        # cross-tenant version ids are the same 404.
+        self._version_entity(framework_version_id)
+        if (
+            payload.parent_section_id is not None
+            and repository.get_section_in_version(
+                self.db,
+                self.tenant_id,
+                framework_version_id,
+                payload.parent_section_id,
+            )
+            is None
+        ):
+            raise InvalidComplianceRequirementSectionError(
+                "parent section is not in this framework version"
+            )
+        if (
+            repository.find_section(
+                self.db, self.tenant_id, framework_version_id, payload.code
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementSectionError(
+                f"section code '{payload.code}' already exists in this framework version"
+            )
+
+        section = repository.create_section(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            framework_version_id=framework_version_id,
+            parent_section_id=payload.parent_section_id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            sort_order=payload.sort_order,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_CREATED,
+            resource_type="compliance_requirement_section",
+            resource_id=str(section.id),
+            after_state=section_audit_state(section),
+            metadata={
+                "framework_version_id": str(framework_version_id),
+                "parent_section_id": (
+                    str(payload.parent_section_id)
+                    if payload.parent_section_id is not None
+                    else None
+                ),
+            },
+        )
+        repository.commit_section(self.db)
+        self._log_section("compliance requirement section created", section, ["created"])
+        return section
+
+    def get_section(self, section_id: UUID) -> ComplianceRequirementSection:
+        return self._section_entity(section_id)
+
+    def list_sections(
+        self,
+        framework_version_id: UUID,
+        filters: ComplianceRequirementSectionFilter,
+    ) -> tuple[list[ComplianceRequirementSection], int]:
+        # The version 404 comes first, then the tenant-scoped page.
+        self._version_entity(framework_version_id)
+        return repository.list_sections(self.db, self.tenant_id, framework_version_id, filters)
+
+    def update_section(
+        self,
+        section_id: UUID,
+        payload: ComplianceRequirementSectionUpdate,
+    ) -> ComplianceRequirementSection:
+        section = self._section_entity(section_id)
+
+        parent_in_payload = "parent_section_id" in payload.model_fields_set
+        new_parent_id = payload.parent_section_id
+        if parent_in_payload and new_parent_id is not None:
+            if (
+                repository.get_section_in_version(
+                    self.db,
+                    self.tenant_id,
+                    section.framework_version_id,
+                    new_parent_id,
+                )
+                is None
+            ):
+                raise InvalidComplianceRequirementSectionError(
+                    "parent section is not in this framework version"
+                )
+            self._check_section_cycle(section_id, new_parent_id)
+
+        if (
+            payload.code is not None
+            and payload.code != section.code
+            and repository.find_section(
+                self.db, self.tenant_id, section.framework_version_id, payload.code
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementSectionError(
+                f"section code '{payload.code}' already exists in this framework version"
+            )
+
+        before_state = section_audit_state(section)
+        changed: list[str] = []
+        if payload.code is not None and payload.code != section.code:
+            section.code = payload.code
+            changed.append("code")
+        if payload.name is not None and payload.name != section.name:
+            section.name = payload.name
+            changed.append("name")
+        if payload.description is not None and payload.description != section.description:
+            section.description = payload.description
+            changed.append("description")
+        if payload.sort_order is not None and payload.sort_order != section.sort_order:
+            section.sort_order = payload.sort_order
+            changed.append("sort_order")
+        # Ruling 16: an explicit null detaches the node to the root; an
+        # omitted key leaves the stored parent untouched.
+        if parent_in_payload and new_parent_id != section.parent_section_id:
+            section.parent_section_id = new_parent_id
+            changed.append("parent_section_id")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_UPDATED,
+                resource_type="compliance_requirement_section",
+                resource_id=str(section.id),
+                before_state=before_state,
+                after_state=section_audit_state(section),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_section(self.db)
+        self._log_section("compliance requirement section updated", section, changed)
+        return section
+
+    def delete_section(self, section_id: UUID) -> None:
+        section = self._section_entity(section_id)
+        requirement_count = repository.count_section_requirements(
+            self.db, self.tenant_id, section_id
+        )
+        child_count = repository.count_section_children(self.db, self.tenant_id, section_id)
+        if requirement_count or child_count:
+            blockers: list[str] = []
+            if requirement_count:
+                blockers.append(f"{requirement_count} requirement(s)")
+            if child_count:
+                blockers.append(f"{child_count} child section(s)")
+            raise ComplianceRequirementSectionNotEmptyError(
+                f"section '{section_id}' cannot be deleted: still holds "
+                + " and ".join(blockers)
+            )
+
+        # Capture the projection before the row disappears, and stage the
+        # event before the delete so both ride the same transaction.
+        before_state = section_audit_state(section)
+        framework_version_id = section.framework_version_id
+        code = section.code
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_DELETED,
+            resource_type="compliance_requirement_section",
+            resource_id=str(section_id),
+            before_state=before_state,
+        )
+        repository.delete_section(self.db, section)
+        repository.commit_section(self.db)
+        self._log_section_values(
+            "compliance requirement section deleted",
+            section_id=section_id,
+            framework_version_id=framework_version_id,
+            code=code,
+            changed=["deleted"],
+        )
+
+    # --- internals ------------------------------------------------------------
+
+    def _check_section_cycle(self, section_id: UUID, parent_id: UUID) -> None:
+        """Walk the proposed parent's chain to the root (Ruling 9).
+
+        Meeting the section itself means the move would close a cycle
+        (self-parent included). The walk is bounded so a corrupt chain
+        cannot spin forever.
+        """
+        current: UUID | None = parent_id
+        hops = 0
+        while current is not None:
+            hops += 1
+            if hops >= 100:
+                raise InvalidComplianceRequirementSectionError(
+                    f"section '{section_id}' parent chain exceeds the supported depth"
+                )
+            if current == section_id:
+                raise InvalidComplianceRequirementSectionError(
+                    f"section '{section_id}' cannot be moved under itself"
+                )
+            parent = repository.get_section(self.db, self.tenant_id, current)
+            if parent is None:
+                break
+            current = parent.parent_section_id
+
+    def _section_entity(self, section_id: UUID) -> ComplianceRequirementSection:
+        section = repository.get_section(self.db, self.tenant_id, section_id)
+        if section is None:
+            raise ComplianceRequirementSectionNotFoundError(
+                f"requirement section '{section_id}' not found"
+            )
+        return section
+
+    def _version_entity(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        version = repository.get_version(self.db, self.tenant_id, version_id)
+        if version is None:
+            raise ComplianceFrameworkVersionNotFoundError(
+                f"framework version '{version_id}' not found"
+            )
+        return version
+
+    def _log_section(
+        self,
+        message: str,
+        section: ComplianceRequirementSection,
+        changed: Sequence[str],
+    ) -> None:
+        self._log_section_values(
+            message,
+            section_id=section.id,
+            framework_version_id=section.framework_version_id,
+            code=section.code,
+            changed=changed,
+        )
+
+    def _log_section_values(
+        self,
+        message: str,
+        *,
+        section_id: UUID,
+        framework_version_id: UUID,
+        code: str,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_requirement_section_id": str(section_id),
+                "compliance_framework_version_id": str(framework_version_id),
+                "tenant_id": str(self.tenant_id),
+                "code": code,
                 "changed_fields": changed,
                 "request_id": self.request_id,
             },

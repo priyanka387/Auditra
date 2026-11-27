@@ -27,16 +27,19 @@ from app.modules.compliance.errors import (
     ComplianceError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
+    DuplicateComplianceRequirementSectionError,
     InvalidComplianceQueryError,
 )
 from app.modules.compliance.models import (
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
+    ComplianceRequirementSection,
 )
 from app.modules.compliance.schemas import (
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
+    ComplianceRequirementSectionFilter,
 )
 
 # Framework sorts are register oriented: when it was added, when it last
@@ -384,3 +387,156 @@ def version_requirement_counts(
         .group_by(ComplianceFrameworkVersion.id)
     ).all()
     return {version_id: int(total) for version_id, total in rows}
+
+
+# --- requirement sections ----------------------------------------------------
+
+
+def create_section(db: Session, **fields) -> ComplianceRequirementSection:
+    section = ComplianceRequirementSection(**fields)
+    db.add(section)
+    return section
+
+
+def get_section(
+    db: Session, tenant_id: UUID, section_id: UUID
+) -> ComplianceRequirementSection | None:
+    return db.scalar(
+        select(ComplianceRequirementSection).where(
+            ComplianceRequirementSection.tenant_id == tenant_id,
+            ComplianceRequirementSection.id == section_id,
+        )
+    )
+
+
+def get_section_in_version(
+    db: Session,
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    section_id: UUID,
+) -> ComplianceRequirementSection | None:
+    """Ruling 9 scoped lookup: cross-tenant, cross-version and nonexistent
+    ids all return ``None`` so callers can answer with one indistinguishable 400."""
+    return db.scalar(
+        select(ComplianceRequirementSection).where(
+            ComplianceRequirementSection.tenant_id == tenant_id,
+            ComplianceRequirementSection.framework_version_id == framework_version_id,
+            ComplianceRequirementSection.id == section_id,
+        )
+    )
+
+
+def find_section(
+    db: Session,
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    code: str,
+) -> ComplianceRequirementSection | None:
+    """Exact-match lookup on the per-version normalized section code."""
+    return db.scalar(
+        select(ComplianceRequirementSection).where(
+            ComplianceRequirementSection.tenant_id == tenant_id,
+            ComplianceRequirementSection.framework_version_id == framework_version_id,
+            ComplianceRequirementSection.code == code,
+        )
+    )
+
+
+def _section_conditions(
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    filters: ComplianceRequirementSectionFilter,
+) -> list:
+    conditions = [
+        ComplianceRequirementSection.tenant_id == tenant_id,
+        ComplianceRequirementSection.framework_version_id == framework_version_id,
+    ]
+    if filters.parent_section_id is not None:
+        conditions.append(
+            ComplianceRequirementSection.parent_section_id == filters.parent_section_id
+        )
+    return conditions
+
+
+def list_sections(
+    db: Session,
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    filters: ComplianceRequirementSectionFilter,
+) -> tuple[list[ComplianceRequirementSection], int]:
+    """The tree is listed flat, in stored order: ``sort_order asc, code asc``
+    with the id as a deterministic tiebreak (Ruling 15)."""
+    conditions = _section_conditions(tenant_id, framework_version_id, filters)
+    total = (
+        db.scalar(
+            select(func.count()).select_from(ComplianceRequirementSection).where(*conditions)
+        )
+        or 0
+    )
+    items = list(
+        db.scalars(
+            select(ComplianceRequirementSection)
+            .where(*conditions)
+            .order_by(
+                ComplianceRequirementSection.sort_order.asc(),
+                ComplianceRequirementSection.code.asc(),
+                ComplianceRequirementSection.id.asc(),
+            )
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def count_section_requirements(db: Session, tenant_id: UUID, section_id: UUID) -> int:
+    """Requirements directly attached to the section, across all statuses."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceRequirement)
+            .where(
+                ComplianceRequirement.tenant_id == tenant_id,
+                ComplianceRequirement.section_id == section_id,
+            )
+        )
+        or 0
+    )
+
+
+def count_section_children(db: Session, tenant_id: UUID, section_id: UUID) -> int:
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceRequirementSection)
+            .where(
+                ComplianceRequirementSection.tenant_id == tenant_id,
+                ComplianceRequirementSection.parent_section_id == section_id,
+            )
+        )
+        or 0
+    )
+
+
+def delete_section(db: Session, section: ComplianceRequirementSection) -> None:
+    db.delete(section)
+
+
+def commit_section(db: Session) -> None:
+    """Persist a section mutation.
+
+    The ``(framework_version_id, code)`` unique index rejects a second
+    section when two requests race past the service's pre-check — that is
+    the invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_requirement_sections_version_code" in str(exc.orig):
+            raise DuplicateComplianceRequirementSectionError(
+                "requirement section code already exists in this framework version"
+            ) from None
+        raise ComplianceError("requirement section could not be saved") from exc
