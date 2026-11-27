@@ -15,7 +15,6 @@ Deliberately absent from create payloads: framework ``status`` (always
 """
 
 from datetime import date, datetime
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -569,8 +568,8 @@ class ComplianceFrameworkFilter(BaseModel):
     status: ComplianceFrameworkStatus | None = None
     publisher: str | None = Field(default=None, max_length=MAX_PUBLISHER)
     search: str | None = Field(default=None, max_length=MAX_SEARCH)
-    sort_by: Literal["created_at", "updated_at", "name", "code"] = "created_at"
-    sort_order: Literal["asc", "desc"] = "desc"
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
 
     @field_validator("framework_type", "status", mode="before")
     @classmethod
@@ -584,8 +583,8 @@ class ComplianceFrameworkVersionFilter(BaseModel):
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=25, ge=1, le=100)
     status: ComplianceFrameworkVersionStatus | None = None
-    sort_by: Literal["created_at", "effective_date"] = "created_at"
-    sort_order: Literal["asc", "desc"] = "desc"
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
 
     @field_validator("status", mode="before")
     @classmethod
@@ -615,8 +614,8 @@ class ComplianceRequirementFilter(BaseModel):
     priority: ComplianceRequirementPriority | None = None
     code: str | None = Field(default=None, max_length=MAX_CODE)
     search: str | None = Field(default=None, max_length=MAX_SEARCH)
-    sort_by: Literal["code", "created_at", "updated_at"] = "code"
-    sort_order: Literal["asc", "desc"] = "asc"
+    sort_by: str = "code"
+    sort_order: str = "asc"
 
     @field_validator("code", mode="before")
     @classmethod

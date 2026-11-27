@@ -227,6 +227,14 @@ def test_filter_defaults():
     assert "sort_by" not in ComplianceRequirementSectionFilter.model_fields
 
 
+def test_filter_accepts_unknown_sort_by():
+    # The repository whitelist owns the 400 COMPLIANCE_QUERY_INVALID; the
+    # schema must not reject unknown sort fields with a 422.
+    assert ComplianceFrameworkFilter(sort_by="nope").sort_by == "nope"
+    assert ComplianceFrameworkVersionFilter(sort_by="nope").sort_by == "nope"
+    assert ComplianceRequirementFilter(sort_by="nope").sort_by == "nope"
+
+
 def test_requirement_filter_normalizes_code():
     filters = ComplianceRequirementFilter(code="a.5.1")
     assert filters.code == "A.5.1"
