@@ -19,17 +19,29 @@ from sqlalchemy.orm import Session
 from app.modules.audit.enums import AuditEventType
 from app.modules.audit.service import AuditService
 from app.modules.compliance import repository
-from app.modules.compliance.enums import FRAMEWORK_TRANSITIONS, ComplianceFrameworkStatus
-from app.modules.compliance.errors import (
-    ComplianceFrameworkNotFoundError,
-    DuplicateComplianceFrameworkError,
-    InvalidComplianceFrameworkStatusError,
+from app.modules.compliance.enums import (
+    FRAMEWORK_TRANSITIONS,
+    VERSION_TRANSITIONS,
+    ComplianceFrameworkStatus,
+    ComplianceFrameworkVersionStatus,
 )
-from app.modules.compliance.models import ComplianceFramework
+from app.modules.compliance.errors import (
+    ComplianceError,
+    ComplianceFrameworkNotFoundError,
+    ComplianceFrameworkVersionNotFoundError,
+    DuplicateComplianceFrameworkError,
+    DuplicateComplianceFrameworkVersionError,
+    InvalidComplianceFrameworkStatusError,
+    InvalidComplianceFrameworkVersionStatusError,
+)
+from app.modules.compliance.models import ComplianceFramework, ComplianceFrameworkVersion
 from app.modules.compliance.schemas import (
     ComplianceFrameworkCreate,
     ComplianceFrameworkFilter,
     ComplianceFrameworkUpdate,
+    ComplianceFrameworkVersionCreate,
+    ComplianceFrameworkVersionFilter,
+    ComplianceFrameworkVersionUpdate,
 )
 
 logger = logging.getLogger("auditra.compliance")
@@ -45,6 +57,19 @@ def framework_audit_state(framework: ComplianceFramework) -> dict:
         "publisher": framework.publisher,
         "website_url": framework.website_url,
         "description": framework.description,
+    }
+
+
+def version_audit_state(version: ComplianceFrameworkVersion) -> dict:
+    """Governance-relevant projection of a framework version for audit state."""
+    return {
+        "framework_id": version.framework_id,
+        "version": version.version,
+        "status": version.status,
+        "release_date": version.release_date,
+        "effective_date": version.effective_date,
+        "retirement_date": version.retirement_date,
+        "description": version.description,
     }
 
 
@@ -178,6 +203,110 @@ class ComplianceFrameworkService:
             "archived",
         )
 
+    # --- versions -------------------------------------------------------------
+
+    def create_version(
+        self, framework_id: UUID, payload: ComplianceFrameworkVersionCreate
+    ) -> ComplianceFrameworkVersion:
+        # The framework lookup is the tenant choke point: an unknown or
+        # cross-tenant framework id is the same 404.
+        self._entity(framework_id)
+        if (
+            repository.find_version(self.db, self.tenant_id, framework_id, payload.version)
+            is not None
+        ):
+            raise DuplicateComplianceFrameworkVersionError(
+                f"framework version '{payload.version}' already exists"
+            )
+
+        version = repository.create_version(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            framework_id=framework_id,
+            version=payload.version,
+            release_date=payload.release_date,
+            effective_date=payload.effective_date,
+            retirement_date=payload.retirement_date,
+            description=payload.description,
+            status=ComplianceFrameworkVersionStatus.DRAFT.value,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_CREATED,
+            resource_type="compliance_framework_version",
+            resource_id=str(version.id),
+            after_state=version_audit_state(version),
+            metadata={"framework_id": str(framework_id)},
+        )
+        repository.commit_version(self.db)
+        self._log_version("compliance framework version created", version, ["created"])
+        return version
+
+    def get_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_entity(version_id)
+
+    def list_versions(
+        self, framework_id: UUID, filters: ComplianceFrameworkVersionFilter
+    ) -> tuple[list[ComplianceFrameworkVersion], int]:
+        # The framework 404 comes first, then the tenant-scoped page.
+        self._entity(framework_id)
+        return repository.list_versions(self.db, self.tenant_id, framework_id, filters)
+
+    def update_version(
+        self, version_id: UUID, payload: ComplianceFrameworkVersionUpdate
+    ) -> ComplianceFrameworkVersion:
+        version = self._version_entity(version_id)
+        self._check_effective_dates(version, payload)
+
+        before_state = version_audit_state(version)
+        changed: list[str] = []
+        if payload.release_date is not None and payload.release_date != version.release_date:
+            version.release_date = payload.release_date
+            changed.append("release_date")
+        if payload.effective_date is not None and payload.effective_date != version.effective_date:
+            version.effective_date = payload.effective_date
+            changed.append("effective_date")
+        if (
+            payload.retirement_date is not None
+            and payload.retirement_date != version.retirement_date
+        ):
+            version.retirement_date = payload.retirement_date
+            changed.append("retirement_date")
+        if payload.description is not None and payload.description != version.description:
+            version.description = payload.description
+            changed.append("description")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_UPDATED,
+                resource_type="compliance_framework_version",
+                resource_id=str(version.id),
+                before_state=before_state,
+                after_state=version_audit_state(version),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_version(self.db)
+        self._log_version("compliance framework version updated", version, changed)
+        return version
+
+    def activate_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_transition(
+            version_id,
+            ComplianceFrameworkVersionStatus.ACTIVE,
+            AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_ACTIVATED,
+            "activated",
+        )
+
+    def retire_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_transition(
+            version_id,
+            ComplianceFrameworkVersionStatus.RETIRED,
+            AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_RETIRED,
+            "retired",
+        )
+
     # --- internals ------------------------------------------------------------
 
     def _transition(
@@ -221,6 +350,88 @@ class ComplianceFrameworkService:
                 "tenant_id": str(self.tenant_id),
                 "code": framework.code,
                 "status": framework.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+    def _check_effective_dates(
+        self,
+        version: ComplianceFrameworkVersion,
+        payload: ComplianceFrameworkVersionUpdate,
+    ) -> None:
+        """Payload-over-stored date rules (Ruling 10), checked before mutation.
+
+        A PATCH supplies only some dates; the untouched ones keep their
+        stored value. The effective triple must still satisfy
+        ``release_date <= effective_date <= retirement_date``.
+        """
+        release = (
+            payload.release_date if payload.release_date is not None else version.release_date
+        )
+        effective = (
+            payload.effective_date if payload.effective_date is not None else version.effective_date
+        )
+        retirement = (
+            payload.retirement_date
+            if payload.retirement_date is not None
+            else version.retirement_date
+        )
+        if release is not None and effective is not None and release > effective:
+            raise ComplianceError("release_date must be on or before effective_date")
+        if effective is not None and retirement is not None and effective > retirement:
+            raise ComplianceError("effective_date must be on or before retirement_date")
+
+    def _version_transition(
+        self,
+        version_id: UUID,
+        target: ComplianceFrameworkVersionStatus,
+        event_type: AuditEventType,
+        verb: str,
+    ) -> ComplianceFrameworkVersion:
+        version = self._version_entity(version_id)
+        if target not in VERSION_TRANSITIONS[version.status]:
+            raise InvalidComplianceFrameworkVersionStatusError(
+                f"framework version '{version_id}' cannot move to '{target}' "
+                f"from '{version.status}'"
+            )
+
+        before_state = version_audit_state(version)
+        version.status = target.value
+        self.audit.record_event(
+            event_type=event_type,
+            resource_type="compliance_framework_version",
+            resource_id=str(version.id),
+            before_state=before_state,
+            after_state=version_audit_state(version),
+            changed_fields=["status"],
+        )
+        repository.commit_version(self.db)
+        self._log_version(f"compliance framework version {verb}", version, ["status"])
+        return version
+
+    def _version_entity(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        version = repository.get_version(self.db, self.tenant_id, version_id)
+        if version is None:
+            raise ComplianceFrameworkVersionNotFoundError(
+                f"framework version '{version_id}' not found"
+            )
+        return version
+
+    def _log_version(
+        self,
+        message: str,
+        version: ComplianceFrameworkVersion,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_framework_version_id": str(version.id),
+                "compliance_framework_id": str(version.framework_id),
+                "tenant_id": str(self.tenant_id),
+                "version": version.version,
+                "status": version.status,
                 "changed_fields": changed,
                 "request_id": self.request_id,
             },

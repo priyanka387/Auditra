@@ -26,6 +26,7 @@ from app.modules.compliance.enums import (
 from app.modules.compliance.errors import (
     ComplianceError,
     DuplicateComplianceFrameworkError,
+    DuplicateComplianceFrameworkVersionError,
     InvalidComplianceQueryError,
 )
 from app.modules.compliance.models import (
@@ -33,7 +34,10 @@ from app.modules.compliance.models import (
     ComplianceFrameworkVersion,
     ComplianceRequirement,
 )
-from app.modules.compliance.schemas import ComplianceFrameworkFilter
+from app.modules.compliance.schemas import (
+    ComplianceFrameworkFilter,
+    ComplianceFrameworkVersionFilter,
+)
 
 # Framework sorts are register oriented: when it was added, when it last
 # moved, and the two identity columns users scan by (plan Ruling 15).
@@ -248,3 +252,135 @@ def select_current_version(
             version.version,
         ),
     )
+
+
+# --- versions ----------------------------------------------------------------
+
+# Version sorts are history oriented: when the row was recorded and when
+# the edition takes effect (plan Ruling 15).
+FRAMEWORK_VERSION_SORT_COLUMNS = {
+    "created_at": ComplianceFrameworkVersion.created_at,
+    "effective_date": ComplianceFrameworkVersion.effective_date,
+}
+
+
+def create_version(db: Session, **fields) -> ComplianceFrameworkVersion:
+    version = ComplianceFrameworkVersion(**fields)
+    db.add(version)
+    return version
+
+
+def get_version(
+    db: Session, tenant_id: UUID, version_id: UUID
+) -> ComplianceFrameworkVersion | None:
+    return db.scalar(
+        select(ComplianceFrameworkVersion).where(
+            ComplianceFrameworkVersion.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.id == version_id,
+        )
+    )
+
+
+def find_version(
+    db: Session, tenant_id: UUID, framework_id: UUID, version: str
+) -> ComplianceFrameworkVersion | None:
+    """Exact-match lookup on the per-framework version label (spec §12)."""
+    return db.scalar(
+        select(ComplianceFrameworkVersion).where(
+            ComplianceFrameworkVersion.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.framework_id == framework_id,
+            ComplianceFrameworkVersion.version == version,
+        )
+    )
+
+
+def _version_conditions(
+    tenant_id: UUID, framework_id: UUID, filters: ComplianceFrameworkVersionFilter
+) -> list:
+    conditions = [
+        ComplianceFrameworkVersion.tenant_id == tenant_id,
+        ComplianceFrameworkVersion.framework_id == framework_id,
+    ]
+    if filters.status is not None:
+        conditions.append(ComplianceFrameworkVersion.status == filters.status.value)
+    return conditions
+
+
+def list_versions(
+    db: Session,
+    tenant_id: UUID,
+    framework_id: UUID,
+    filters: ComplianceFrameworkVersionFilter,
+) -> tuple[list[ComplianceFrameworkVersion], int]:
+    conditions = _version_conditions(tenant_id, framework_id, filters)
+    total = (
+        db.scalar(
+            select(func.count()).select_from(ComplianceFrameworkVersion).where(*conditions)
+        )
+        or 0
+    )
+
+    sort_column = FRAMEWORK_VERSION_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceFrameworkVersion)
+            .where(*conditions)
+            .order_by(ordering, ComplianceFrameworkVersion.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def commit_version(db: Session) -> None:
+    """Persist a version mutation.
+
+    The ``(framework_id, version)`` unique index rejects a second label
+    when two requests race past the service's pre-check — that is the
+    invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_framework_versions_framework_version" in str(exc.orig):
+            raise DuplicateComplianceFrameworkVersionError(
+                "framework version already exists"
+            ) from None
+        raise ComplianceError("framework version could not be saved") from exc
+
+
+def version_requirement_counts(
+    db: Session, tenant_id: UUID, version_ids: Sequence[UUID]
+) -> dict[UUID, int]:
+    """Requirement counts per version, across **all** statuses (Ruling 11).
+
+    One GROUP BY query for a whole page — never one query per version.
+    Versions without requirements are absent; callers fill in zero.
+    """
+    if not version_ids:
+        return {}
+    rows = db.execute(
+        select(
+            ComplianceFrameworkVersion.id,
+            func.count(ComplianceRequirement.id),
+        )
+        .select_from(ComplianceFrameworkVersion)
+        .join(
+            ComplianceRequirement,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .where(
+            ComplianceFrameworkVersion.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.id.in_(tuple(version_ids)),
+            ComplianceRequirement.tenant_id == tenant_id,
+        )
+        .group_by(ComplianceFrameworkVersion.id)
+    ).all()
+    return {version_id: int(total) for version_id, total in rows}
