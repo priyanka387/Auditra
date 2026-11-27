@@ -27,6 +27,7 @@ from app.modules.compliance.errors import (
     ComplianceError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
+    DuplicateComplianceRequirementError,
     DuplicateComplianceRequirementSectionError,
     InvalidComplianceQueryError,
 )
@@ -39,6 +40,7 @@ from app.modules.compliance.models import (
 from app.modules.compliance.schemas import (
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
+    ComplianceRequirementFilter,
     ComplianceRequirementSectionFilter,
 )
 
@@ -540,3 +542,131 @@ def commit_section(db: Session) -> None:
                 "requirement section code already exists in this framework version"
             ) from None
         raise ComplianceError("requirement section could not be saved") from exc
+
+
+# --- requirements ------------------------------------------------------------
+
+
+def create_requirement(db: Session, **fields) -> ComplianceRequirement:
+    requirement = ComplianceRequirement(**fields)
+    db.add(requirement)
+    return requirement
+
+
+def get_requirement(
+    db: Session, tenant_id: UUID, requirement_id: UUID
+) -> ComplianceRequirement | None:
+    return db.scalar(
+        select(ComplianceRequirement).where(
+            ComplianceRequirement.tenant_id == tenant_id,
+            ComplianceRequirement.id == requirement_id,
+        )
+    )
+
+
+def find_requirement(
+    db: Session,
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    code: str,
+) -> ComplianceRequirement | None:
+    """Exact-match lookup on the per-version normalized requirement code."""
+    return db.scalar(
+        select(ComplianceRequirement).where(
+            ComplianceRequirement.tenant_id == tenant_id,
+            ComplianceRequirement.framework_version_id == framework_version_id,
+            ComplianceRequirement.code == code,
+        )
+    )
+
+
+# Requirement sorts are catalog oriented: code order (the default users
+# scan by), when the row was recorded, and when it last moved (Ruling 15).
+REQUIREMENT_SORT_COLUMNS = {
+    "code": ComplianceRequirement.code,
+    "created_at": ComplianceRequirement.created_at,
+    "updated_at": ComplianceRequirement.updated_at,
+}
+
+
+def _requirement_conditions(
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    filters: ComplianceRequirementFilter,
+) -> list:
+    conditions = [
+        ComplianceRequirement.tenant_id == tenant_id,
+        ComplianceRequirement.framework_version_id == framework_version_id,
+    ]
+    if filters.section_id is not None:
+        conditions.append(ComplianceRequirement.section_id == filters.section_id)
+    if filters.status is not None:
+        conditions.append(ComplianceRequirement.status == filters.status.value)
+    if filters.applicability is not None:
+        conditions.append(
+            ComplianceRequirement.applicability == filters.applicability.value
+        )
+    if filters.priority is not None:
+        conditions.append(ComplianceRequirement.priority == filters.priority.value)
+    if filters.code is not None:
+        conditions.append(ComplianceRequirement.code == filters.code)
+    if filters.search is not None:
+        term = f"%{filters.search}%"
+        conditions.append(
+            or_(
+                ComplianceRequirement.code.ilike(term),
+                ComplianceRequirement.title.ilike(term),
+                ComplianceRequirement.requirement_text.ilike(term),
+            )
+        )
+    return conditions
+
+
+def list_requirements(
+    db: Session,
+    tenant_id: UUID,
+    framework_version_id: UUID,
+    filters: ComplianceRequirementFilter,
+) -> tuple[list[ComplianceRequirement], int]:
+    conditions = _requirement_conditions(tenant_id, framework_version_id, filters)
+    total = (
+        db.scalar(
+            select(func.count()).select_from(ComplianceRequirement).where(*conditions)
+        )
+        or 0
+    )
+
+    sort_column = REQUIREMENT_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceRequirement)
+            .where(*conditions)
+            .order_by(ordering, ComplianceRequirement.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def commit_requirement(db: Session) -> None:
+    """Persist a requirement mutation.
+
+    The ``(framework_version_id, code)`` unique index rejects a second
+    requirement when two requests race past the service's pre-check —
+    that is the invariant working, so it maps to 409. Any other integrity
+    failure means a referenced row vanished or the applicability backstop
+    fired; roll back rather than keep a half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_requirements_version_code" in str(exc.orig):
+            raise DuplicateComplianceRequirementError(
+                "requirement code already exists in this framework version"
+            ) from None
+        raise ComplianceError("requirement could not be saved") from exc
