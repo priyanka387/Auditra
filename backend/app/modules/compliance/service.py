@@ -58,6 +58,7 @@ from app.modules.compliance.schemas import (
     ComplianceFrameworkVersionCreate,
     ComplianceFrameworkVersionFilter,
     ComplianceFrameworkVersionUpdate,
+    ComplianceOverviewResponse,
     ComplianceRequirementApplicabilityUpdate,
     ComplianceRequirementCreate,
     ComplianceRequirementFilter,
@@ -181,6 +182,35 @@ class ComplianceFrameworkService:
 
     def list(self, filters: ComplianceFrameworkFilter) -> tuple[list[ComplianceFramework], int]:
         return repository.list_frameworks(self.db, self.tenant_id, filters)
+
+    def get_overview(self) -> ComplianceOverviewResponse:
+        """The spec §35 dashboard numbers for this tenant.
+
+        Counts only; the UI derives percentages. Requirements are counted
+        exclusively through active versions (Ruling 11), so retired and
+        draft editions never inflate the metrics.
+        """
+        distribution = repository.requirement_applicability_distribution(
+            self.db, self.tenant_id
+        )
+        return ComplianceOverviewResponse(
+            active_frameworks=repository.count_active_frameworks(
+                self.db, self.tenant_id
+            ),
+            active_framework_versions=repository.count_active_versions(
+                self.db, self.tenant_id
+            ),
+            total_requirements=sum(distribution.values()),
+            applicable_requirements=distribution.get(
+                ComplianceRequirementApplicability.APPLICABLE.value, 0
+            ),
+            under_review_requirements=distribution.get(
+                ComplianceRequirementApplicability.UNDER_REVIEW.value, 0
+            ),
+            not_applicable_requirements=distribution.get(
+                ComplianceRequirementApplicability.NOT_APPLICABLE.value, 0
+            ),
+        )
 
     # --- update ---------------------------------------------------------------
 

@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.compliance.enums import (
+    ComplianceFrameworkStatus,
     ComplianceFrameworkVersionStatus,
     ComplianceRequirementApplicability,
     ComplianceRequirementStatus,
@@ -670,3 +671,65 @@ def commit_requirement(db: Session) -> None:
                 "requirement code already exists in this framework version"
             ) from None
         raise ComplianceError("requirement could not be saved") from exc
+
+
+# --- overview ----------------------------------------------------------------
+
+
+def count_active_frameworks(db: Session, tenant_id: UUID) -> int:
+    """Active frameworks in the tenant (spec §35 overview metric)."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceFramework)
+            .where(
+                ComplianceFramework.tenant_id == tenant_id,
+                ComplianceFramework.status == ComplianceFrameworkStatus.ACTIVE.value,
+            )
+        )
+        or 0
+    )
+
+
+def count_active_versions(db: Session, tenant_id: UUID) -> int:
+    """Active framework versions in the tenant (spec §35 overview metric)."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceFrameworkVersion)
+            .where(
+                ComplianceFrameworkVersion.tenant_id == tenant_id,
+                ComplianceFrameworkVersion.status
+                == ComplianceFrameworkVersionStatus.ACTIVE.value,
+            )
+        )
+        or 0
+    )
+
+
+def requirement_applicability_distribution(db: Session, tenant_id: UUID) -> dict[str, int]:
+    """Requirement counts by applicability, scoped to **active** versions.
+
+    One GROUP BY query for the whole tenant; requirements under retired or
+    draft versions never count (Ruling 11). Applicabilities with no rows
+    are absent; the service fills in zero.
+    """
+    rows = db.execute(
+        select(
+            ComplianceRequirement.applicability,
+            func.count(ComplianceRequirement.id),
+        )
+        .select_from(ComplianceRequirement)
+        .join(
+            ComplianceFrameworkVersion,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .where(
+            ComplianceRequirement.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.status
+            == ComplianceFrameworkVersionStatus.ACTIVE.value,
+        )
+        .group_by(ComplianceRequirement.applicability)
+    ).all()
+    return {applicability: int(total) for applicability, total in rows}

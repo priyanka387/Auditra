@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.modules.assessment.seed import seed_assessment_templates
+from app.modules.compliance.seed import seed_compliance_framework
 from app.modules.model_inventory.models import ModelProvider, ModelType
 from app.modules.risk.seed import seed_risk_categories
 from app.modules.risk_scoring.seed import seed_scoring_framework
@@ -69,4 +70,7 @@ if __name__ == "__main__":
         # RF-03: per-tenant system scoring framework; idempotent, so
         # re-running the seed never duplicates the matrix
         seed_scoring_framework(db, settings.default_tenant_id)
+        # RF-05: per-tenant synthetic compliance framework; idempotent, so
+        # re-running the seed never duplicates the framework
+        seed_compliance_framework(db, settings.default_tenant_id)
         db.commit()
