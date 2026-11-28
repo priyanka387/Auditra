@@ -968,6 +968,82 @@ def test_risk_treatment_tables_exist(database):
         engine.dispose()
 
 
+def test_compliance_tables_exist(database):
+    """RF-05 adds the compliance framework tables (migration 0019)."""
+    engine = sa.create_engine(settings.database_url, poolclass=sa.pool.NullPool)
+    compliance_tables = (
+        "compliance_frameworks",
+        "compliance_framework_versions",
+        "compliance_requirement_sections",
+        "compliance_requirements",
+    )
+    try:
+        insp = sa.inspect(engine)
+        for table in compliance_tables:
+            assert insp.has_table(table), table
+
+        framework_columns = {c["name"] for c in insp.get_columns("compliance_frameworks")}
+        assert "framework_type" in framework_columns
+
+        version_columns = {c["name"] for c in insp.get_columns("compliance_framework_versions")}
+        assert "retirement_date" in version_columns
+
+        section_columns = {c["name"] for c in insp.get_columns("compliance_requirement_sections")}
+        assert "parent_section_id" in section_columns
+
+        requirement_columns = {c["name"] for c in insp.get_columns("compliance_requirements")}
+        assert "applicability_reason" in requirement_columns
+
+        version_fks = {
+            fk["constrained_columns"][0]: fk["referred_table"]
+            for fk in insp.get_foreign_keys("compliance_framework_versions")
+        }
+        assert version_fks["framework_id"] == "compliance_frameworks"
+
+        section_fks = {
+            fk["constrained_columns"][0]: fk["referred_table"]
+            for fk in insp.get_foreign_keys("compliance_requirement_sections")
+        }
+        assert section_fks["framework_version_id"] == "compliance_framework_versions"
+        assert section_fks["parent_section_id"] == "compliance_requirement_sections"
+
+        requirement_fks = {
+            fk["constrained_columns"][0]: fk["referred_table"]
+            for fk in insp.get_foreign_keys("compliance_requirements")
+        }
+        assert requirement_fks["framework_version_id"] == "compliance_framework_versions"
+        assert requirement_fks["section_id"] == "compliance_requirement_sections"
+
+        framework_unique = {
+            c["name"]: c for c in insp.get_unique_constraints("compliance_frameworks")
+        }
+        assert framework_unique["uq_compliance_frameworks_tenant_code"]["column_names"] == [
+            "tenant_id",
+            "code",
+        ]
+        version_unique = {
+            c["name"]: c for c in insp.get_unique_constraints("compliance_framework_versions")
+        }
+        assert version_unique["uq_compliance_framework_versions_framework_version"][
+            "column_names"
+        ] == ["framework_id", "version"]
+        section_unique = {
+            c["name"]: c for c in insp.get_unique_constraints("compliance_requirement_sections")
+        }
+        assert section_unique["uq_compliance_requirement_sections_version_code"][
+            "column_names"
+        ] == ["framework_version_id", "code"]
+        requirement_unique = {
+            c["name"]: c for c in insp.get_unique_constraints("compliance_requirements")
+        }
+        assert requirement_unique["uq_compliance_requirements_version_code"]["column_names"] == [
+            "framework_version_id",
+            "code",
+        ]
+    finally:
+        engine.dispose()
+
+
 def test_risk_treatment_migration_downgrade_and_upgrade(database):
     """RF-04 migration 0018 is reversible without touching earlier tables."""
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))

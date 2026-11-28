@@ -1,0 +1,1072 @@
+"""Compliance Framework & Requirement services (RF-05): CRUD, lifecycle, tenant
+isolation, audit.
+
+Follows the RF-01/RF-03/RF-04 pattern: tenant-scoped entity lookups
+(unknown and cross-tenant ids are indistinguishable 404s), the state
+machine validated *before* any mutation, governance events staged with
+``AuditService.record_event`` in the same transaction, then a single
+commit. Duplicate framework codes are pre-checked and race-safe via the
+repository's IntegrityError fallback (Ruling 5).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from uuid import UUID, uuid4
+
+from sqlalchemy.orm import Session
+
+from app.modules.audit.enums import AuditEventType
+from app.modules.audit.service import AuditService
+from app.modules.compliance import repository
+from app.modules.compliance.enums import (
+    FRAMEWORK_TRANSITIONS,
+    REQUIREMENT_TRANSITIONS,
+    VERSION_TRANSITIONS,
+    ComplianceFrameworkStatus,
+    ComplianceFrameworkVersionStatus,
+    ComplianceRequirementApplicability,
+    ComplianceRequirementStatus,
+)
+from app.modules.compliance.errors import (
+    ComplianceError,
+    ComplianceFrameworkNotFoundError,
+    ComplianceFrameworkVersionNotFoundError,
+    ComplianceRequirementNotFoundError,
+    ComplianceRequirementSectionNotEmptyError,
+    ComplianceRequirementSectionNotFoundError,
+    DuplicateComplianceFrameworkError,
+    DuplicateComplianceFrameworkVersionError,
+    DuplicateComplianceRequirementError,
+    DuplicateComplianceRequirementSectionError,
+    InvalidComplianceFrameworkStatusError,
+    InvalidComplianceFrameworkVersionStatusError,
+    InvalidComplianceRequirementSectionError,
+    InvalidComplianceRequirementStatusError,
+)
+from app.modules.compliance.models import (
+    ComplianceFramework,
+    ComplianceFrameworkVersion,
+    ComplianceRequirement,
+    ComplianceRequirementSection,
+)
+from app.modules.compliance.schemas import (
+    ComplianceFrameworkCreate,
+    ComplianceFrameworkFilter,
+    ComplianceFrameworkUpdate,
+    ComplianceFrameworkVersionCreate,
+    ComplianceFrameworkVersionFilter,
+    ComplianceFrameworkVersionUpdate,
+    ComplianceOverviewResponse,
+    ComplianceRequirementApplicabilityUpdate,
+    ComplianceRequirementCreate,
+    ComplianceRequirementFilter,
+    ComplianceRequirementSectionCreate,
+    ComplianceRequirementSectionFilter,
+    ComplianceRequirementSectionUpdate,
+    ComplianceRequirementUpdate,
+)
+
+logger = logging.getLogger("auditra.compliance")
+
+
+def framework_audit_state(framework: ComplianceFramework) -> dict:
+    """Governance-relevant projection of a framework for audit state."""
+    return {
+        "name": framework.name,
+        "code": framework.code,
+        "framework_type": framework.framework_type,
+        "status": framework.status,
+        "publisher": framework.publisher,
+        "website_url": framework.website_url,
+        "description": framework.description,
+    }
+
+
+def version_audit_state(version: ComplianceFrameworkVersion) -> dict:
+    """Governance-relevant projection of a framework version for audit state."""
+    return {
+        "framework_id": version.framework_id,
+        "version": version.version,
+        "status": version.status,
+        "release_date": version.release_date,
+        "effective_date": version.effective_date,
+        "retirement_date": version.retirement_date,
+        "description": version.description,
+    }
+
+
+def section_audit_state(section: ComplianceRequirementSection) -> dict:
+    """Governance-relevant projection of a requirement section for audit state."""
+    return {
+        "framework_version_id": section.framework_version_id,
+        "parent_section_id": section.parent_section_id,
+        "code": section.code,
+        "name": section.name,
+        "sort_order": section.sort_order,
+    }
+
+
+def requirement_audit_state(requirement: ComplianceRequirement) -> dict:
+    """Governance-relevant projection of a requirement for audit state."""
+    return {
+        "framework_version_id": requirement.framework_version_id,
+        "section_id": requirement.section_id,
+        "code": requirement.code,
+        "title": requirement.title,
+        "status": requirement.status,
+        "priority": requirement.priority,
+        "applicability": requirement.applicability,
+        "applicability_reason": requirement.applicability_reason,
+    }
+
+
+class ComplianceFrameworkService:
+    """The RF-05 framework register and its draft → active → archived lifecycle.
+
+    Authorization is tenant isolation plus validation (Ruling 3): there
+    are no roles yet, so every lookup is tenant-scoped and the state
+    machine runs regardless of who is calling.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        request_id: str | None = None,
+        actor: str | None = None,
+        source: str = "api",
+    ) -> None:
+        self.db = db
+        self.tenant_id = tenant_id
+        self.request_id = request_id
+        self.actor = actor
+        self.audit = AuditService(db, tenant_id, request_id=request_id, actor=actor, source=source)
+
+    # --- create ---------------------------------------------------------------
+
+    def create(self, payload: ComplianceFrameworkCreate) -> ComplianceFramework:
+        if repository.find_framework_by_code(self.db, self.tenant_id, payload.code) is not None:
+            raise DuplicateComplianceFrameworkError(
+                f"framework code '{payload.code}' already exists"
+            )
+
+        framework = repository.create_framework(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            name=payload.name,
+            code=payload.code,
+            description=payload.description,
+            publisher=payload.publisher,
+            framework_type=payload.framework_type.value,
+            status=ComplianceFrameworkStatus.DRAFT.value,
+            website_url=payload.website_url,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_FRAMEWORK_CREATED,
+            resource_type="compliance_framework",
+            resource_id=str(framework.id),
+            after_state=framework_audit_state(framework),
+        )
+        repository.commit_framework(self.db)
+        self._log("compliance framework created", framework, ["created"])
+        return framework
+
+    # --- read -----------------------------------------------------------------
+
+    def get(self, framework_id: UUID) -> ComplianceFramework:
+        return self._entity(framework_id)
+
+    def list(self, filters: ComplianceFrameworkFilter) -> tuple[list[ComplianceFramework], int]:
+        return repository.list_frameworks(self.db, self.tenant_id, filters)
+
+    def get_overview(self) -> ComplianceOverviewResponse:
+        """The spec §35 dashboard numbers for this tenant.
+
+        Counts only; the UI derives percentages. Requirements are counted
+        exclusively through active versions (Ruling 11), so retired and
+        draft editions never inflate the metrics.
+        """
+        distribution = repository.requirement_applicability_distribution(
+            self.db, self.tenant_id
+        )
+        return ComplianceOverviewResponse(
+            active_frameworks=repository.count_active_frameworks(
+                self.db, self.tenant_id
+            ),
+            active_framework_versions=repository.count_active_versions(
+                self.db, self.tenant_id
+            ),
+            total_requirements=sum(distribution.values()),
+            applicable_requirements=distribution.get(
+                ComplianceRequirementApplicability.APPLICABLE.value, 0
+            ),
+            under_review_requirements=distribution.get(
+                ComplianceRequirementApplicability.UNDER_REVIEW.value, 0
+            ),
+            not_applicable_requirements=distribution.get(
+                ComplianceRequirementApplicability.NOT_APPLICABLE.value, 0
+            ),
+        )
+
+    # --- update ---------------------------------------------------------------
+
+    def update(self, framework_id: UUID, payload: ComplianceFrameworkUpdate) -> ComplianceFramework:
+        framework = self._entity(framework_id)
+        if (
+            payload.code is not None
+            and payload.code != framework.code
+            and repository.find_framework_by_code(self.db, self.tenant_id, payload.code) is not None
+        ):
+            raise DuplicateComplianceFrameworkError(
+                f"framework code '{payload.code}' already exists"
+            )
+
+        before_state = framework_audit_state(framework)
+        changed: list[str] = []
+        if payload.name is not None and payload.name != framework.name:
+            framework.name = payload.name
+            changed.append("name")
+        if payload.code is not None and payload.code != framework.code:
+            framework.code = payload.code
+            changed.append("code")
+        if payload.description is not None and payload.description != framework.description:
+            framework.description = payload.description
+            changed.append("description")
+        if payload.publisher is not None and payload.publisher != framework.publisher:
+            framework.publisher = payload.publisher
+            changed.append("publisher")
+        if (
+            payload.framework_type is not None
+            and payload.framework_type.value != framework.framework_type
+        ):
+            framework.framework_type = payload.framework_type.value
+            changed.append("framework_type")
+        if payload.website_url is not None and payload.website_url != framework.website_url:
+            framework.website_url = payload.website_url
+            changed.append("website_url")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_FRAMEWORK_UPDATED,
+                resource_type="compliance_framework",
+                resource_id=str(framework.id),
+                before_state=before_state,
+                after_state=framework_audit_state(framework),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_framework(self.db)
+        self._log("compliance framework updated", framework, changed)
+        return framework
+
+    # --- lifecycle ------------------------------------------------------------
+
+    def activate(self, framework_id: UUID) -> ComplianceFramework:
+        return self._transition(
+            framework_id,
+            ComplianceFrameworkStatus.ACTIVE,
+            AuditEventType.COMPLIANCE_FRAMEWORK_ACTIVATED,
+            "activated",
+        )
+
+    def archive(self, framework_id: UUID) -> ComplianceFramework:
+        return self._transition(
+            framework_id,
+            ComplianceFrameworkStatus.ARCHIVED,
+            AuditEventType.COMPLIANCE_FRAMEWORK_ARCHIVED,
+            "archived",
+        )
+
+    # --- versions -------------------------------------------------------------
+
+    def create_version(
+        self, framework_id: UUID, payload: ComplianceFrameworkVersionCreate
+    ) -> ComplianceFrameworkVersion:
+        # The framework lookup is the tenant choke point: an unknown or
+        # cross-tenant framework id is the same 404.
+        self._entity(framework_id)
+        if (
+            repository.find_version(self.db, self.tenant_id, framework_id, payload.version)
+            is not None
+        ):
+            raise DuplicateComplianceFrameworkVersionError(
+                f"framework version '{payload.version}' already exists"
+            )
+
+        version = repository.create_version(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            framework_id=framework_id,
+            version=payload.version,
+            release_date=payload.release_date,
+            effective_date=payload.effective_date,
+            retirement_date=payload.retirement_date,
+            description=payload.description,
+            status=ComplianceFrameworkVersionStatus.DRAFT.value,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_CREATED,
+            resource_type="compliance_framework_version",
+            resource_id=str(version.id),
+            after_state=version_audit_state(version),
+            metadata={"framework_id": str(framework_id)},
+        )
+        repository.commit_version(self.db)
+        self._log_version("compliance framework version created", version, ["created"])
+        return version
+
+    def get_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_entity(version_id)
+
+    def list_versions(
+        self, framework_id: UUID, filters: ComplianceFrameworkVersionFilter
+    ) -> tuple[list[ComplianceFrameworkVersion], int]:
+        # The framework 404 comes first, then the tenant-scoped page.
+        self._entity(framework_id)
+        return repository.list_versions(self.db, self.tenant_id, framework_id, filters)
+
+    def update_version(
+        self, version_id: UUID, payload: ComplianceFrameworkVersionUpdate
+    ) -> ComplianceFrameworkVersion:
+        version = self._version_entity(version_id)
+        self._check_effective_dates(version, payload)
+
+        before_state = version_audit_state(version)
+        changed: list[str] = []
+        if payload.release_date is not None and payload.release_date != version.release_date:
+            version.release_date = payload.release_date
+            changed.append("release_date")
+        if payload.effective_date is not None and payload.effective_date != version.effective_date:
+            version.effective_date = payload.effective_date
+            changed.append("effective_date")
+        if (
+            payload.retirement_date is not None
+            and payload.retirement_date != version.retirement_date
+        ):
+            version.retirement_date = payload.retirement_date
+            changed.append("retirement_date")
+        if payload.description is not None and payload.description != version.description:
+            version.description = payload.description
+            changed.append("description")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_UPDATED,
+                resource_type="compliance_framework_version",
+                resource_id=str(version.id),
+                before_state=before_state,
+                after_state=version_audit_state(version),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_version(self.db)
+        self._log_version("compliance framework version updated", version, changed)
+        return version
+
+    def activate_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_transition(
+            version_id,
+            ComplianceFrameworkVersionStatus.ACTIVE,
+            AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_ACTIVATED,
+            "activated",
+        )
+
+    def retire_version(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        return self._version_transition(
+            version_id,
+            ComplianceFrameworkVersionStatus.RETIRED,
+            AuditEventType.COMPLIANCE_FRAMEWORK_VERSION_RETIRED,
+            "retired",
+        )
+
+    # --- internals ------------------------------------------------------------
+
+    def _transition(
+        self,
+        framework_id: UUID,
+        target: ComplianceFrameworkStatus,
+        event_type: AuditEventType,
+        verb: str,
+    ) -> ComplianceFramework:
+        framework = self._entity(framework_id)
+        if target not in FRAMEWORK_TRANSITIONS[framework.status]:
+            raise InvalidComplianceFrameworkStatusError(
+                f"framework '{framework_id}' cannot move to '{target}' from '{framework.status}'"
+            )
+
+        before_state = framework_audit_state(framework)
+        framework.status = target.value
+        self.audit.record_event(
+            event_type=event_type,
+            resource_type="compliance_framework",
+            resource_id=str(framework.id),
+            before_state=before_state,
+            after_state=framework_audit_state(framework),
+            changed_fields=["status"],
+        )
+        repository.commit_framework(self.db)
+        self._log(f"compliance framework {verb}", framework, ["status"])
+        return framework
+
+    def _entity(self, framework_id: UUID) -> ComplianceFramework:
+        framework = repository.get_framework(self.db, self.tenant_id, framework_id)
+        if framework is None:
+            raise ComplianceFrameworkNotFoundError(f"framework '{framework_id}' not found")
+        return framework
+
+    def _log(self, message: str, framework: ComplianceFramework, changed: Sequence[str]) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_framework_id": str(framework.id),
+                "tenant_id": str(self.tenant_id),
+                "code": framework.code,
+                "status": framework.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+    def _check_effective_dates(
+        self,
+        version: ComplianceFrameworkVersion,
+        payload: ComplianceFrameworkVersionUpdate,
+    ) -> None:
+        """Payload-over-stored date rules (Ruling 10), checked before mutation.
+
+        A PATCH supplies only some dates; the untouched ones keep their
+        stored value. The effective triple must still satisfy
+        ``release_date <= effective_date <= retirement_date``.
+        """
+        release = (
+            payload.release_date if payload.release_date is not None else version.release_date
+        )
+        effective = (
+            payload.effective_date if payload.effective_date is not None else version.effective_date
+        )
+        retirement = (
+            payload.retirement_date
+            if payload.retirement_date is not None
+            else version.retirement_date
+        )
+        if release is not None and effective is not None and release > effective:
+            raise ComplianceError("release_date must be on or before effective_date")
+        if effective is not None and retirement is not None and effective > retirement:
+            raise ComplianceError("effective_date must be on or before retirement_date")
+
+    def _version_transition(
+        self,
+        version_id: UUID,
+        target: ComplianceFrameworkVersionStatus,
+        event_type: AuditEventType,
+        verb: str,
+    ) -> ComplianceFrameworkVersion:
+        version = self._version_entity(version_id)
+        if target not in VERSION_TRANSITIONS[version.status]:
+            raise InvalidComplianceFrameworkVersionStatusError(
+                f"framework version '{version_id}' cannot move to '{target}' "
+                f"from '{version.status}'"
+            )
+
+        before_state = version_audit_state(version)
+        version.status = target.value
+        self.audit.record_event(
+            event_type=event_type,
+            resource_type="compliance_framework_version",
+            resource_id=str(version.id),
+            before_state=before_state,
+            after_state=version_audit_state(version),
+            changed_fields=["status"],
+        )
+        repository.commit_version(self.db)
+        self._log_version(f"compliance framework version {verb}", version, ["status"])
+        return version
+
+    def _version_entity(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        version = repository.get_version(self.db, self.tenant_id, version_id)
+        if version is None:
+            raise ComplianceFrameworkVersionNotFoundError(
+                f"framework version '{version_id}' not found"
+            )
+        return version
+
+    def _log_version(
+        self,
+        message: str,
+        version: ComplianceFrameworkVersion,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_framework_version_id": str(version.id),
+                "compliance_framework_id": str(version.framework_id),
+                "tenant_id": str(self.tenant_id),
+                "version": version.version,
+                "status": version.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+
+class ComplianceRequirementService:
+    """The RF-05 requirement catalog: the per-version section tree and,
+    from Task 7, the requirements that hang off it.
+
+    Authorization is tenant isolation plus validation (Ruling 3): every
+    lookup is tenant-scoped, and references into another framework
+    version — or another tenant — collapse into one indistinguishable 400
+    (Ruling 9) so the response never leaks existence.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        request_id: str | None = None,
+        actor: str | None = None,
+        source: str = "api",
+    ) -> None:
+        self.db = db
+        self.tenant_id = tenant_id
+        self.request_id = request_id
+        self.actor = actor
+        self.audit = AuditService(db, tenant_id, request_id=request_id, actor=actor, source=source)
+
+    # --- sections -------------------------------------------------------------
+
+    def create_section(
+        self,
+        framework_version_id: UUID,
+        payload: ComplianceRequirementSectionCreate,
+    ) -> ComplianceRequirementSection:
+        # The version lookup is the tenant choke point: unknown and
+        # cross-tenant version ids are the same 404.
+        self._version_entity(framework_version_id)
+        if (
+            payload.parent_section_id is not None
+            and repository.get_section_in_version(
+                self.db,
+                self.tenant_id,
+                framework_version_id,
+                payload.parent_section_id,
+            )
+            is None
+        ):
+            raise InvalidComplianceRequirementSectionError(
+                "parent section is not in this framework version"
+            )
+        if (
+            repository.find_section(
+                self.db, self.tenant_id, framework_version_id, payload.code
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementSectionError(
+                f"section code '{payload.code}' already exists in this framework version"
+            )
+
+        section = repository.create_section(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            framework_version_id=framework_version_id,
+            parent_section_id=payload.parent_section_id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            sort_order=payload.sort_order,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_CREATED,
+            resource_type="compliance_requirement_section",
+            resource_id=str(section.id),
+            after_state=section_audit_state(section),
+            metadata={
+                "framework_version_id": str(framework_version_id),
+                "parent_section_id": (
+                    str(payload.parent_section_id)
+                    if payload.parent_section_id is not None
+                    else None
+                ),
+            },
+        )
+        repository.commit_section(self.db)
+        self._log_section("compliance requirement section created", section, ["created"])
+        return section
+
+    def get_section(self, section_id: UUID) -> ComplianceRequirementSection:
+        return self._section_entity(section_id)
+
+    def list_sections(
+        self,
+        framework_version_id: UUID,
+        filters: ComplianceRequirementSectionFilter,
+    ) -> tuple[list[ComplianceRequirementSection], int]:
+        # The version 404 comes first, then the tenant-scoped page.
+        self._version_entity(framework_version_id)
+        return repository.list_sections(self.db, self.tenant_id, framework_version_id, filters)
+
+    def update_section(
+        self,
+        section_id: UUID,
+        payload: ComplianceRequirementSectionUpdate,
+    ) -> ComplianceRequirementSection:
+        section = self._section_entity(section_id)
+
+        parent_in_payload = "parent_section_id" in payload.model_fields_set
+        new_parent_id = payload.parent_section_id
+        if parent_in_payload and new_parent_id is not None:
+            if (
+                repository.get_section_in_version(
+                    self.db,
+                    self.tenant_id,
+                    section.framework_version_id,
+                    new_parent_id,
+                )
+                is None
+            ):
+                raise InvalidComplianceRequirementSectionError(
+                    "parent section is not in this framework version"
+                )
+            self._check_section_cycle(section_id, new_parent_id)
+
+        if (
+            payload.code is not None
+            and payload.code != section.code
+            and repository.find_section(
+                self.db, self.tenant_id, section.framework_version_id, payload.code
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementSectionError(
+                f"section code '{payload.code}' already exists in this framework version"
+            )
+
+        before_state = section_audit_state(section)
+        changed: list[str] = []
+        if payload.code is not None and payload.code != section.code:
+            section.code = payload.code
+            changed.append("code")
+        if payload.name is not None and payload.name != section.name:
+            section.name = payload.name
+            changed.append("name")
+        if payload.description is not None and payload.description != section.description:
+            section.description = payload.description
+            changed.append("description")
+        if payload.sort_order is not None and payload.sort_order != section.sort_order:
+            section.sort_order = payload.sort_order
+            changed.append("sort_order")
+        # Ruling 16: an explicit null detaches the node to the root; an
+        # omitted key leaves the stored parent untouched.
+        if parent_in_payload and new_parent_id != section.parent_section_id:
+            section.parent_section_id = new_parent_id
+            changed.append("parent_section_id")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_UPDATED,
+                resource_type="compliance_requirement_section",
+                resource_id=str(section.id),
+                before_state=before_state,
+                after_state=section_audit_state(section),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_section(self.db)
+        self._log_section("compliance requirement section updated", section, changed)
+        return section
+
+    def delete_section(self, section_id: UUID) -> None:
+        section = self._section_entity(section_id)
+        requirement_count = repository.count_section_requirements(
+            self.db, self.tenant_id, section_id
+        )
+        child_count = repository.count_section_children(self.db, self.tenant_id, section_id)
+        if requirement_count or child_count:
+            blockers: list[str] = []
+            if requirement_count:
+                blockers.append(f"{requirement_count} requirement(s)")
+            if child_count:
+                blockers.append(f"{child_count} child section(s)")
+            raise ComplianceRequirementSectionNotEmptyError(
+                f"section '{section_id}' cannot be deleted: still holds "
+                + " and ".join(blockers)
+            )
+
+        # Capture the projection before the row disappears, and stage the
+        # event before the delete so both ride the same transaction.
+        before_state = section_audit_state(section)
+        framework_version_id = section.framework_version_id
+        code = section.code
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_SECTION_DELETED,
+            resource_type="compliance_requirement_section",
+            resource_id=str(section_id),
+            before_state=before_state,
+        )
+        repository.delete_section(self.db, section)
+        repository.commit_section(self.db)
+        self._log_section_values(
+            "compliance requirement section deleted",
+            section_id=section_id,
+            framework_version_id=framework_version_id,
+            code=code,
+            changed=["deleted"],
+        )
+
+    # --- requirements ---------------------------------------------------------
+
+    def create_requirement(
+        self,
+        framework_version_id: UUID,
+        payload: ComplianceRequirementCreate,
+    ) -> ComplianceRequirement:
+        # The version lookup is the tenant choke point: unknown and
+        # cross-tenant version ids are the same 404.
+        self._version_entity(framework_version_id)
+        if (
+            payload.section_id is not None
+            and repository.get_section_in_version(
+                self.db,
+                self.tenant_id,
+                framework_version_id,
+                payload.section_id,
+            )
+            is None
+        ):
+            raise InvalidComplianceRequirementSectionError(
+                "section is not in this framework version"
+            )
+        if (
+            repository.find_requirement(
+                self.db, self.tenant_id, framework_version_id, payload.code
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementError(
+                f"requirement code '{payload.code}' already exists in this framework version"
+            )
+
+        requirement = repository.create_requirement(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            framework_version_id=framework_version_id,
+            section_id=payload.section_id,
+            code=payload.code,
+            title=payload.title,
+            description=payload.description,
+            requirement_text=payload.requirement_text,
+            guidance=payload.guidance,
+            priority=payload.priority.value,
+            status=ComplianceRequirementStatus.DRAFT.value,
+            # Ruling 8: applicability is assigned only through its dedicated
+            # workflow; new requirements start undetermined.
+            applicability=ComplianceRequirementApplicability.UNDER_REVIEW.value,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_CREATED,
+            resource_type="compliance_requirement",
+            resource_id=str(requirement.id),
+            after_state=requirement_audit_state(requirement),
+            metadata={
+                "framework_version_id": str(framework_version_id),
+                "section_id": (
+                    str(payload.section_id) if payload.section_id is not None else None
+                ),
+            },
+        )
+        repository.commit_requirement(self.db)
+        self._log_requirement("compliance requirement created", requirement, ["created"])
+        return requirement
+
+    def get_requirement(self, requirement_id: UUID) -> ComplianceRequirement:
+        return self._requirement_entity(requirement_id)
+
+    def list_requirements(
+        self,
+        framework_version_id: UUID,
+        filters: ComplianceRequirementFilter,
+    ) -> tuple[list[ComplianceRequirement], int]:
+        # The version 404 comes first, then the tenant-scoped page.
+        self._version_entity(framework_version_id)
+        return repository.list_requirements(
+            self.db, self.tenant_id, framework_version_id, filters
+        )
+
+    def update_requirement(
+        self,
+        requirement_id: UUID,
+        payload: ComplianceRequirementUpdate,
+    ) -> ComplianceRequirement:
+        requirement = self._requirement_entity(requirement_id)
+        # Retired is terminal: the row stays readable but immutable (spec §18).
+        if requirement.status == ComplianceRequirementStatus.RETIRED.value:
+            raise InvalidComplianceRequirementStatusError(
+                f"requirement '{requirement_id}' is retired and cannot be updated"
+            )
+
+        section_in_payload = "section_id" in payload.model_fields_set
+        new_section_id = payload.section_id
+        if (
+            section_in_payload
+            and new_section_id is not None
+            and repository.get_section_in_version(
+                self.db,
+                self.tenant_id,
+                requirement.framework_version_id,
+                new_section_id,
+            )
+            is None
+        ):
+            raise InvalidComplianceRequirementSectionError(
+                "section is not in this framework version"
+            )
+
+        if (
+            payload.code is not None
+            and payload.code != requirement.code
+            and repository.find_requirement(
+                self.db,
+                self.tenant_id,
+                requirement.framework_version_id,
+                payload.code,
+            )
+            is not None
+        ):
+            raise DuplicateComplianceRequirementError(
+                f"requirement code '{payload.code}' already exists in this framework version"
+            )
+
+        before_state = requirement_audit_state(requirement)
+        changed: list[str] = []
+        if payload.code is not None and payload.code != requirement.code:
+            requirement.code = payload.code
+            changed.append("code")
+        if payload.title is not None and payload.title != requirement.title:
+            requirement.title = payload.title
+            changed.append("title")
+        if payload.description is not None and payload.description != requirement.description:
+            requirement.description = payload.description
+            changed.append("description")
+        if (
+            payload.requirement_text is not None
+            and payload.requirement_text != requirement.requirement_text
+        ):
+            requirement.requirement_text = payload.requirement_text
+            changed.append("requirement_text")
+        if payload.guidance is not None and payload.guidance != requirement.guidance:
+            requirement.guidance = payload.guidance
+            changed.append("guidance")
+        if payload.priority is not None and payload.priority.value != requirement.priority:
+            requirement.priority = payload.priority.value
+            changed.append("priority")
+        # Ruling 16: an explicit null detaches the requirement to its
+        # framework version (spec §11); an omitted key leaves it untouched.
+        if section_in_payload and new_section_id != requirement.section_id:
+            requirement.section_id = new_section_id
+            changed.append("section_id")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_REQUIREMENT_UPDATED,
+                resource_type="compliance_requirement",
+                resource_id=str(requirement.id),
+                before_state=before_state,
+                after_state=requirement_audit_state(requirement),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_requirement(self.db)
+        self._log_requirement("compliance requirement updated", requirement, changed)
+        return requirement
+
+    def activate_requirement(self, requirement_id: UUID) -> ComplianceRequirement:
+        return self._requirement_transition(
+            requirement_id,
+            ComplianceRequirementStatus.ACTIVE,
+            AuditEventType.COMPLIANCE_REQUIREMENT_ACTIVATED,
+            "activated",
+        )
+
+    def retire_requirement(self, requirement_id: UUID) -> ComplianceRequirement:
+        return self._requirement_transition(
+            requirement_id,
+            ComplianceRequirementStatus.RETIRED,
+            AuditEventType.COMPLIANCE_REQUIREMENT_RETIRED,
+            "retired",
+        )
+
+    def set_applicability(
+        self,
+        requirement_id: UUID,
+        payload: ComplianceRequirementApplicabilityUpdate,
+    ) -> ComplianceRequirement:
+        requirement = self._requirement_entity(requirement_id)
+        # Ruling 8: terminals are immutable, including applicability.
+        if requirement.status == ComplianceRequirementStatus.RETIRED.value:
+            raise InvalidComplianceRequirementStatusError(
+                f"requirement '{requirement_id}' is retired and its applicability is immutable"
+            )
+
+        before_state = requirement_audit_state(requirement)
+        requirement.applicability = payload.applicability.value
+        requirement.applicability_reason = payload.applicability_reason
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_REQUIREMENT_APPLICABILITY_CHANGED,
+            resource_type="compliance_requirement",
+            resource_id=str(requirement.id),
+            before_state=before_state,
+            after_state=requirement_audit_state(requirement),
+            changed_fields=["applicability", "applicability_reason"],
+        )
+        repository.commit_requirement(self.db)
+        self._log_requirement(
+            "compliance requirement applicability changed",
+            requirement,
+            ["applicability", "applicability_reason"],
+        )
+        return requirement
+
+    # --- internals ------------------------------------------------------------
+
+    def _check_section_cycle(self, section_id: UUID, parent_id: UUID) -> None:
+        """Walk the proposed parent's chain to the root (Ruling 9).
+
+        Meeting the section itself means the move would close a cycle
+        (self-parent included). The walk is bounded so a corrupt chain
+        cannot spin forever.
+        """
+        current: UUID | None = parent_id
+        hops = 0
+        while current is not None:
+            hops += 1
+            if hops >= 100:
+                raise InvalidComplianceRequirementSectionError(
+                    f"section '{section_id}' parent chain exceeds the supported depth"
+                )
+            if current == section_id:
+                raise InvalidComplianceRequirementSectionError(
+                    f"section '{section_id}' cannot be moved under itself"
+                )
+            parent = repository.get_section(self.db, self.tenant_id, current)
+            if parent is None:
+                break
+            current = parent.parent_section_id
+
+    def _section_entity(self, section_id: UUID) -> ComplianceRequirementSection:
+        section = repository.get_section(self.db, self.tenant_id, section_id)
+        if section is None:
+            raise ComplianceRequirementSectionNotFoundError(
+                f"requirement section '{section_id}' not found"
+            )
+        return section
+
+    def _version_entity(self, version_id: UUID) -> ComplianceFrameworkVersion:
+        version = repository.get_version(self.db, self.tenant_id, version_id)
+        if version is None:
+            raise ComplianceFrameworkVersionNotFoundError(
+                f"framework version '{version_id}' not found"
+            )
+        return version
+
+    def _log_section(
+        self,
+        message: str,
+        section: ComplianceRequirementSection,
+        changed: Sequence[str],
+    ) -> None:
+        self._log_section_values(
+            message,
+            section_id=section.id,
+            framework_version_id=section.framework_version_id,
+            code=section.code,
+            changed=changed,
+        )
+
+    def _log_section_values(
+        self,
+        message: str,
+        *,
+        section_id: UUID,
+        framework_version_id: UUID,
+        code: str,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_requirement_section_id": str(section_id),
+                "compliance_framework_version_id": str(framework_version_id),
+                "tenant_id": str(self.tenant_id),
+                "code": code,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+    def _requirement_transition(
+        self,
+        requirement_id: UUID,
+        target: ComplianceRequirementStatus,
+        event_type: AuditEventType,
+        verb: str,
+    ) -> ComplianceRequirement:
+        requirement = self._requirement_entity(requirement_id)
+        if target not in REQUIREMENT_TRANSITIONS[requirement.status]:
+            raise InvalidComplianceRequirementStatusError(
+                f"requirement '{requirement_id}' cannot move to '{target}' "
+                f"from '{requirement.status}'"
+            )
+
+        before_state = requirement_audit_state(requirement)
+        requirement.status = target.value
+        self.audit.record_event(
+            event_type=event_type,
+            resource_type="compliance_requirement",
+            resource_id=str(requirement.id),
+            before_state=before_state,
+            after_state=requirement_audit_state(requirement),
+            changed_fields=["status"],
+        )
+        repository.commit_requirement(self.db)
+        self._log_requirement(f"compliance requirement {verb}", requirement, ["status"])
+        return requirement
+
+    def _requirement_entity(self, requirement_id: UUID) -> ComplianceRequirement:
+        requirement = repository.get_requirement(self.db, self.tenant_id, requirement_id)
+        if requirement is None:
+            raise ComplianceRequirementNotFoundError(
+                f"requirement '{requirement_id}' not found"
+            )
+        return requirement
+
+    def _log_requirement(
+        self,
+        message: str,
+        requirement: ComplianceRequirement,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_requirement_id": str(requirement.id),
+                "compliance_framework_version_id": str(
+                    requirement.framework_version_id
+                ),
+                "tenant_id": str(self.tenant_id),
+                "code": requirement.code,
+                "status": requirement.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )

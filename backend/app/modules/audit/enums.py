@@ -48,6 +48,22 @@ class AuditEventType(StrEnum):
     RISK_TREATMENT_ACTION_COMPLETED = "risk.treatment_action_completed"
     RISK_TREATMENT_ACTION_CANCELLED = "risk.treatment_action_cancelled"
     RISK_TREATMENT_RESIDUAL_ASSESSMENT_CREATED = "risk.treatment_residual_assessment_created"
+    COMPLIANCE_FRAMEWORK_CREATED = "compliance.framework_created"
+    COMPLIANCE_FRAMEWORK_UPDATED = "compliance.framework_updated"
+    COMPLIANCE_FRAMEWORK_ACTIVATED = "compliance.framework_activated"
+    COMPLIANCE_FRAMEWORK_ARCHIVED = "compliance.framework_archived"
+    COMPLIANCE_FRAMEWORK_VERSION_CREATED = "compliance.framework_version_created"
+    COMPLIANCE_FRAMEWORK_VERSION_UPDATED = "compliance.framework_version_updated"
+    COMPLIANCE_FRAMEWORK_VERSION_ACTIVATED = "compliance.framework_version_activated"
+    COMPLIANCE_FRAMEWORK_VERSION_RETIRED = "compliance.framework_version_retired"
+    COMPLIANCE_REQUIREMENT_SECTION_CREATED = "compliance.requirement_section_created"
+    COMPLIANCE_REQUIREMENT_SECTION_UPDATED = "compliance.requirement_section_updated"
+    COMPLIANCE_REQUIREMENT_SECTION_DELETED = "compliance.requirement_section_deleted"
+    COMPLIANCE_REQUIREMENT_CREATED = "compliance.requirement_created"
+    COMPLIANCE_REQUIREMENT_UPDATED = "compliance.requirement_updated"
+    COMPLIANCE_REQUIREMENT_ACTIVATED = "compliance.requirement_activated"
+    COMPLIANCE_REQUIREMENT_RETIRED = "compliance.requirement_retired"
+    COMPLIANCE_REQUIREMENT_APPLICABILITY_CHANGED = "compliance.requirement_applicability_changed"
 
 
 EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")

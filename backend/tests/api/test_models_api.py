@@ -301,6 +301,24 @@ def test_openapi_contract(client):
         "/api/v1/treatment-actions/{action_id}",
         "/api/v1/treatment-actions/{action_id}/complete",
         "/api/v1/treatment-actions/{action_id}/cancel",
+        # RF-05 compliance: framework/version/section/requirement routers
+        # + overview (25 new operations on 16 path keys)
+        "/api/v1/compliance/frameworks",
+        "/api/v1/compliance/frameworks/{framework_id}",
+        "/api/v1/compliance/frameworks/{framework_id}/activate",
+        "/api/v1/compliance/frameworks/{framework_id}/archive",
+        "/api/v1/compliance/frameworks/{framework_id}/versions",
+        "/api/v1/compliance/framework-versions/{version_id}",
+        "/api/v1/compliance/framework-versions/{version_id}/activate",
+        "/api/v1/compliance/framework-versions/{version_id}/retire",
+        "/api/v1/compliance/framework-versions/{version_id}/sections",
+        "/api/v1/compliance/framework-versions/{version_id}/requirements",
+        "/api/v1/compliance/sections/{section_id}",
+        "/api/v1/compliance/requirements/{requirement_id}",
+        "/api/v1/compliance/requirements/{requirement_id}/activate",
+        "/api/v1/compliance/requirements/{requirement_id}/retire",
+        "/api/v1/compliance/requirements/{requirement_id}/applicability",
+        "/api/v1/compliance/overview",
     } <= set(paths)
     assert {"post", "get"} <= set(paths["/api/v1/models"])
     assert {"get", "patch", "delete"} <= set(paths["/api/v1/models/{model_id}"])
@@ -313,9 +331,11 @@ def test_openapi_contract(client):
     # the nested evidence listing (Sub-feature 9), the RF-01 risk
     # register + taxonomy endpoints, the RF-02 assessment workflow +
     # template catalog endpoints, the RF-03 scoring framework /
-    # score / overview endpoints (10 new operations) and the RF-04
-    # treatment / action / residual endpoints (15 new operations)
-    assert sum(len(methods) for methods in paths.values()) == 114
+    # score / overview endpoints (10 new operations), the RF-04
+    # treatment / action / residual endpoints (15 new operations) and the
+    # RF-05 compliance framework / version / section / requirement /
+    # overview endpoints (25 new operations)
+    assert sum(len(methods) for methods in paths.values()) == 139
 
     schemas = app.openapi()["components"]["schemas"]
     assert {"ModelVersionCreate", "ModelVersionResponse"} <= set(schemas)
