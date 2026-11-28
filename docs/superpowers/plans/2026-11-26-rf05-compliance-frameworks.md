@@ -76,23 +76,23 @@
 - Consumes: repo conventions (documented in this plan's Rulings; inspected from `risk_treatment/`, `risk_scoring/`, `risk/`, `assessment/`, `audit/`, `app/main.py`, `tests/conftest.py`, `alembic/versions/0018_risk_treatment.py`).
 - Produces: committed spec + plan; verified baseline; initialized ledger.
 
-- [ ] **Step 1: Verify workspace state**
+- [x] **Step 1: Verify workspace state**
 
 Run `git status`, `git branch --show-current`. Expected: clean tree on `main`. Create and switch to `feature/rf05-compliance-frameworks` from `main` HEAD (`af7e5f7`).
 
-- [ ] **Step 2: Install dependencies**
+- [x] **Step 2: Install dependencies**
 
 Run `uv sync` (with `UV_LINK_MODE=copy`) from `backend/`. Expected: exits 0.
 
-- [ ] **Step 3: Run the baseline suite**
+- [x] **Step 3: Run the baseline suite**
 
 Run `uv run pytest -q` from `backend/`. Expected: all existing tests pass (PostgreSQL reachable on localhost:5433). If failures pre-exist, stop and report.
 
-- [ ] **Step 4: Commit spec + plan**
+- [x] **Step 4: Commit spec + plan**
 
 Commit both files as `docs(compliance): RF-05 compliance framework and requirements spec and plan`. Expected: clean `git status` except future work.
 
-- [ ] **Step 5: Initialize ledger**
+- [x] **Step 5: Initialize ledger**
 
 Run `sdd-workspace` for this plan; create `progress.md` with first line `# SDD ledger — plan: docs/superpowers/plans/2026-11-26-rf05-compliance-frameworks.md`; write the pre-flight shared-interface rows (Task 2 enums/errors/models/audit-events → Tasks 3–9; Task 3 schemas → Tasks 4–9; Task 4 framework service → Tasks 5, 8, 9; Task 5 version service → Tasks 6–9; Task 6 section service + Task 7 requirement service → Task 9; Task 9 bumps the OpenAPI count once → Task 10 must not; Task 8 seed → conftest deliberately unchanged) and the baseline test count.
 
@@ -132,7 +132,7 @@ Run `sdd-workspace` for this plan; create `progress.md` with first line `# SDD l
   - Migration revision `"0019"`, `down_revision="0018"`, file `0019_compliance_frameworks.py`, docstring header `"""compliance frameworks and requirements (RF-05)"""`, explicit `op.create_table` style matching `0018` (tables in parent→child order: frameworks, versions, sections, requirements; self-FK on sections; reversible downgrade drops indexes then tables, children first).
   - conftest TRUNCATE list includes the four new tables (front of the list, before `discovery_evidence`).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `backend/tests/unit/test_compliance_models.py`:
 - `test_framework_enums` — `ComplianceFrameworkType` == `{regulatory, standard, certification, internal, contractual, other}`; `ComplianceFrameworkStatus` == `{draft, active, archived}`; `ComplianceFrameworkVersionStatus` == `{draft, active, retired}`; `ComplianceRequirementStatus` == `{draft, active, retired}`; `ComplianceRequirementApplicability` == `{applicable, not_applicable, under_review}`; `ComplianceRequirementPriority` == `{low, medium, high, critical}`; every stored value is lowercase.
@@ -143,19 +143,19 @@ Run `sdd-workspace` for this plan; create `progress.md` with first line `# SDD l
 
 Extend `backend/tests/integration/test_migration.py` with `test_compliance_tables_exist` — reflects all four tables via `sa.inspect`, asserting columns (`framework_type`, `retirement_date`, `parent_section_id`, `applicability_reason`), FKs (versions→frameworks, sections→versions, sections→sections, requirements→versions, requirements→sections), and the unique constraints `uq_compliance_frameworks_tenant_code`, `uq_compliance_framework_versions_framework_version`, `uq_compliance_requirement_sections_version_code`, `uq_compliance_requirements_version_code`.
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/unit/test_compliance_models.py tests/integration/test_migration.py -q`. Expected: FAIL/ERROR — `ModuleNotFoundError: app.modules.compliance` (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Create `__init__.py` (one-line docstring, `risk_treatment` style), `enums.py`, `errors.py`, `models.py` per Interfaces; append the 16 audit members; write migration `0019_compliance_frameworks.py`; add the four tables to the conftest TRUNCATE list.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run `uv run pytest tests/unit/test_compliance_models.py tests/integration/test_migration.py -q`. Expected: PASS. Then run the full suite `uv run pytest -q` — expected all green (conftest rebuilds the test DB from migrations each session).
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 `uv run ruff check .` clean; `uv run ruff format` on touched files. Commit: `feat(compliance): compliance domain enums, errors, models, audit events and migration 0019 (RF-05)`.
 
@@ -183,7 +183,7 @@ Run `uv run pytest tests/unit/test_compliance_models.py tests/integration/test_m
   - List wrappers (all): `items`, `page`, `page_size`, `total`, `total_pages` — `ComplianceFrameworkListResponse`, `ComplianceFrameworkVersionListResponse`, `ComplianceRequirementSectionListResponse`, `ComplianceRequirementListResponse`.
   - Filters (all `extra="forbid"`): `ComplianceFrameworkFilter` (`page`, `page_size` le 100, `framework_type` optional, `status` optional, `publisher` optional max 255, `search` optional max 255, `sort_by` whitelist `created_at|updated_at|name|code` default `created_at`, `sort_order` default `desc`); `ComplianceFrameworkVersionFilter` (`page`, `page_size`, `status` optional, `sort_by` whitelist `created_at|effective_date` default `created_at`, `sort_order` default `desc`); `ComplianceRequirementSectionFilter` (`page`, `page_size`, `parent_section_id` optional UUID — **no sort params**, Ruling 15); `ComplianceRequirementFilter` (`page`, `page_size`, `section_id` optional UUID, `status` optional, `applicability` optional, `priority` optional, `code` optional max 64 normalized-uppercase, `search` optional max 255, `sort_by` whitelist `code|created_at|updated_at` default `code`, `sort_order` default `asc`).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/unit/test_compliance_schemas.py`:
 - `test_framework_create_requires_name_and_code` (each missing → `ValidationError`; blank/whitespace → `ValidationError`).
@@ -206,19 +206,19 @@ Run `uv run pytest tests/unit/test_compliance_models.py tests/integration/test_m
 - `test_response_requires_timezone_aware_timestamps` (naive `created_at` on `ComplianceRequirementResponse` → `ValidationError`).
 - `test_overview_response_defaults_to_zeroes`.
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/unit/test_compliance_schemas.py -q`. Expected: ERROR — `ModuleNotFoundError: app.modules.compliance.schemas`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `schemas.py` per Interfaces (strip/uppercase validators and tz-aware timestamp validators mirror `risk_treatment/schemas.py`; date cross-validators as `model_validator(mode="after")`; applicability rule as a `model_validator(mode="after")`).
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run `uv run pytest tests/unit/test_compliance_schemas.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): compliance schemas with code normalization and applicability validation (RF-05)`.
 
@@ -245,7 +245,7 @@ ruff clean. Commit: `feat(compliance): compliance schemas with code normalizatio
     - `framework_audit_state(framework) -> dict` module helper (name, code, framework_type, status, publisher, website_url, description).
 - Audit: nothing further (all 16 event types already added in Task 2).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_framework_service.py` (fixtures: `db`; helper `_service(db, tenant_id=None)` → `ComplianceFrameworkService(db, tenant_id or settings.default_tenant_id)`; helper `_payload(**overrides)` → `ComplianceFrameworkCreate(name="ISO/IEC 42001", code="ISO-42001", framework_type=STANDARD, publisher="ISO", …)`; `other_tenant = uuid4()`):
 - `test_create_framework_persists_draft_with_audit` (status `draft`, code stored uppercase, `created_by` None; audit `compliance.framework_created`, `resource_type` `compliance_framework`, `metadata` empty/None-safe; `created_at`/`updated_at` tz-aware).
@@ -261,19 +261,19 @@ ruff clean. Commit: `feat(compliance): compliance schemas with code normalizatio
 - `test_framework_mutations_cross_tenant_404` (update/activate/archive tenant B's framework from tenant A → 404).
 - `test_framework_requirement_counts_scoped_to_active_versions` (seed via direct inserts: framework with versions v1 active + v2 retired, requirements under each — counts report only v1's requirements; `select_current_version` picks v1).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_framework_service.py -q`. Expected: ERROR — `ModuleNotFoundError: app.modules.compliance.repository` / service.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `repository.py` (framework block + counts/versions helpers), `service.py` (`ComplianceFrameworkService` + `framework_audit_state`) per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 `uv run pytest tests/integration/test_compliance_framework_service.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): framework service with lifecycle, counts and audit (RF-05)`.
 
@@ -299,7 +299,7 @@ ruff clean. Commit: `feat(compliance): framework service with lifecycle, counts 
     - `retire_version(version_id)` — only `active → retired` (status only; `retirement_date` stays whatever PATCH set — Ruling 6 note); audit `compliance.framework_version_retired`; commit.
     - `version_audit_state(version) -> dict` module helper (framework_id, version, status, release_date, effective_date, retirement_date, description).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_framework_version_service.py` (fixtures: seeded framework via `ComplianceFrameworkService.create`; `other_tenant` framework):
 - `test_create_version_persists_draft_with_audit` (version "2023", dates echoed, status `draft`, audit `compliance.framework_version_created` with `metadata.framework_id`).
@@ -315,19 +315,19 @@ ruff clean. Commit: `feat(compliance): framework service with lifecycle, counts 
 - `test_list_versions_tenant_scoped_sorted` (default created_at desc; unknown sort → 400; cross-tenant framework's versions never listed).
 - `test_version_mutations_cross_tenant_404` (get/update/activate/retire tenant B's version → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_framework_version_service.py -q`. Expected: FAIL — `create_version` not found (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Version repository block + `ComplianceFrameworkService` version methods + `version_audit_state` per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): framework version service with date rules and lifecycle (RF-05)`.
 
@@ -352,7 +352,7 @@ ruff clean. Commit: `feat(compliance): framework version service with date rules
     - `delete_section(section_id) -> None` — tenant 404; `count_section_requirements > 0` or `count_section_children > 0` → `ComplianceRequirementSectionNotEmptyError` 409 (message names which blocker); audit `compliance.requirement_section_deleted` with `before_state=section_audit_state(...)` staged **before** the delete; `delete_section` + single commit (stray IntegrityError → `ComplianceError` 400).
     - `section_audit_state(section) -> dict` module helper (framework_version_id, parent_section_id, code, name, sort_order).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_section_service.py` (fixtures: framework + version "1.0" created through `ComplianceFrameworkService`; second version of same framework; `other_tenant` version; helper `_svc(db, tenant=None)`, `_payload(code, name, **kw)`):
 - `test_create_section_persists_with_audit` (code `"a.5"` normalized `"A.5"`, sort_order 0 default, audit `compliance.requirement_section_created` with `metadata.framework_version_id`).
@@ -372,19 +372,19 @@ ruff clean. Commit: `feat(compliance): framework version service with date rules
 - `test_delete_section_with_child_409` (child section attached → 409).
 - `test_section_mutations_cross_tenant_404` (get/update/delete tenant B's section → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_section_service.py -q`. Expected: ERROR — `ComplianceRequirementService` not defined / `create_section` missing.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Section repository block + `ComplianceRequirementService` (constructor, section methods, `section_audit_state`) per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): requirement section service with hierarchy validation (RF-05)`.
 
@@ -411,7 +411,7 @@ ruff clean. Commit: `feat(compliance): requirement section service with hierarch
     - `set_applicability(requirement_id, payload: ComplianceRequirementApplicabilityUpdate) -> ComplianceRequirement` — tenant 404; status `retired` → 409 `InvalidComplianceRequirementStatusError` (Ruling 8); reason rule already schema-enforced (422) — service stores `payload.applicability.value` + `payload.applicability_reason` exactly (None clears); audit **only** `compliance.requirement_applicability_changed` with `before_state`/`after_state` (both carrying applicability + reason) and `changed_fields=["applicability", "applicability_reason"]`; single commit.
     - `requirement_audit_state(requirement) -> dict` module helper (framework_version_id, section_id, code, title, status, priority, applicability, applicability_reason).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_requirement_service.py` (fixtures: framework + active version + sections A.5/A.6 via the services; `other_tenant` version; `_svc(db, tenant=None)`, `_payload(code, title, requirement_text, **kw)`):
 - `test_create_requirement_birth_state_with_audit` (status `draft`, applicability `under_review`, priority `medium`, `created_by` None; audit `compliance.requirement_created`).
@@ -432,19 +432,19 @@ ruff clean. Commit: `feat(compliance): requirement section service with hierarch
 - `test_requirement_detach_from_section` (PATCH `section_id: None` via fields_set → stored None; PATCH without the key leaves it).
 - `test_requirement_mutations_cross_tenant_404` (get/update/activate/retire/applicability on tenant B's requirement → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_requirement_service.py -q`. Expected: FAIL — `create_requirement` not found (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Requirement repository block + `ComplianceRequirementService` requirement methods + `requirement_audit_state` per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Then section regression: `uv run pytest tests/integration/test_compliance_section_service.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): requirement service with lifecycle, applicability and search (RF-05)`.
 
@@ -468,7 +468,7 @@ ruff clean. Commit: `feat(compliance): requirement service with lifecycle, appli
   - `seed.py`: constants `AI_GOVERNANCE_FRAMEWORK_NAME = "AI Governance Framework"`, `AI_GOVERNANCE_FRAMEWORK_CODE = "AI-GOV"`; `seed_compliance_framework(db: Session, tenant_id: UUID) -> int` — returns 0 when `(tenant_id, code="AI-GOV")` exists else inserts: framework (`framework_type=internal`, `status=active`, `publisher="Auditra (synthetic)"`, description noting synthetic data), version `"1.0"` (`status=active`, `release_date`/`effective_date` `date(2026, 1, 1)`), requirements `("AI-GOV-01", "AI Governance Policy", HIGH, applicable)`, `("AI-GOV-02", "AI Risk Assessment", HIGH, applicable)`, `("AI-GOV-03", "AI System Inventory", MEDIUM, under_review)` — all `status=active`, requirement_text is short **synthetic** text (no copyrighted standard content, spec §37), `flush`, returns 1. Idempotency backed by `uq_compliance_frameworks_tenant_code` / `uq_compliance_framework_versions_framework_version` / `uq_compliance_requirements_version_code`.
   - `app/seed.py` `__main__` gains `seed_compliance_framework(db, settings.default_tenant_id)` after the RF-03 line, with a comment mirroring the RF-01..RF-03 ones (idempotent). **conftest is not modified** (Ruling 13).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_overview_service.py` (fixtures: build known state — tenant A: framework F1 active with active version V1 (3 requirements: 2 applicable, 1 under_review) + retired version V2 (2 requirements, one `not_applicable`), framework F2 draft with draft version (1 requirement); `other_tenant`: its own framework + active version + 1 applicable requirement):
 - `test_overview_counts_active_frameworks_and_versions` (F1 active + F2 draft → `active_frameworks` 1; V1 active + V2 retired + draft → `active_framework_versions` 1).
@@ -481,19 +481,19 @@ ruff clean. Commit: `feat(compliance): requirement service with lifecycle, appli
 - `test_seed_is_idempotent` (second call returns 0; row counts unchanged: 1 framework, 1 version, 3 requirements).
 - `test_seed_is_per_tenant` (other tenant seeds independently → returns 1; each tenant has its own `AI-GOV`).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run the two new files → ERROR — `get_overview` / `seed_compliance_framework` not found (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Overview repository queries + `get_overview` + `seed.py` + `app/seed.py` wiring per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the two new files → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): compliance overview metrics and synthetic seed framework (RF-05)`.
 
@@ -529,7 +529,7 @@ ruff clean. Commit: `feat(compliance): compliance overview metrics and synthetic
   - Errors use the existing envelope: 404 `COMPLIANCE_FRAMEWORK_NOT_FOUND` / `COMPLIANCE_FRAMEWORK_VERSION_NOT_FOUND` / `COMPLIANCE_REQUIREMENT_SECTION_NOT_FOUND` / `COMPLIANCE_REQUIREMENT_NOT_FOUND`; 409 `COMPLIANCE_FRAMEWORK_DUPLICATE` / `COMPLIANCE_FRAMEWORK_STATUS_INVALID` / `COMPLIANCE_FRAMEWORK_VERSION_DUPLICATE` / `COMPLIANCE_FRAMEWORK_VERSION_STATUS_INVALID` / `COMPLIANCE_REQUIREMENT_SECTION_DUPLICATE` / `COMPLIANCE_REQUIREMENT_SECTION_NOT_EMPTY` / `COMPLIANCE_REQUIREMENT_DUPLICATE` / `COMPLIANCE_REQUIREMENT_STATUS_INVALID`; 400 `COMPLIANCE_ERROR` / `COMPLIANCE_QUERY_INVALID` / `COMPLIANCE_REQUIREMENT_SECTION_INVALID`; 422 `VALIDATION_ERROR` for malformed bodies, blank codes/titles, inverted dates, applicability without reason, unknown query params via domain 400.
   - OpenAPI operation count: 114 + 25 = **139** (verify the delta at runtime; adjust the asserted number to the real count if the existing 114 has drifted, and record the ruling).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/api/test_compliance_api.py` (fixtures: `client`, `db`; helpers: create framework/version/section/requirement via API):
 - Framework: `test_create_framework_returns_201_draft` (code normalized, status `draft`, counts 0); `test_create_framework_duplicate_409_envelope` (code `COMPLIANCE_FRAMEWORK_DUPLICATE`); `test_create_framework_validation_422` (missing name; bogus `framework_type`; extra field `status`); `test_get_framework_detail_includes_versions_and_counts` (active version with 2 requirements → `current_version "1.0"`, `requirement_count` 2, `versions[0].requirement_count` 2); `test_framework_list_filters` (type/status/publisher/search; unknown query param → 400 `COMPLIANCE_QUERY_INVALID`; unknown sort → 400); `test_patch_framework_updates_name` + `test_patch_framework_rejects_status_422`; `test_framework_activate_archive_flow` (activate → `active`; archive → `archived`; activate again → 409 `COMPLIANCE_FRAMEWORK_STATUS_INVALID`); `test_framework_404_envelope` (unknown UUID → `COMPLIANCE_FRAMEWORK_NOT_FOUND`).
@@ -541,19 +541,19 @@ ruff clean. Commit: `feat(compliance): compliance overview metrics and synthetic
 
 Also update `tests/api/test_models_api.py::test_openapi_contract`: add the 16 path keys to the membership set (with an `# RF-05 compliance…` comment mirroring the RF-04 block) and bump `== 114` to the verified new total (expected **139**).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/api/test_compliance_api.py tests/api/test_models_api.py::test_openapi_contract -q`. Expected: FAIL with 404 NOT_FOUND (routes missing) and contract count mismatch.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `routes.py` with the five routers + shared `_service`/`_reject_unknown_query`/`_build_*` helpers + response builders (`_framework_response(framework, db, detail=False)` attaching counts/`current_version` (+`versions` when detail), `_requirement_response(..., detail=False)` attaching context labels when detail); register all five routers in `create_app()`.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 `uv run pytest tests/api/test_compliance_api.py tests/api/test_models_api.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): compliance framework, version, section, requirement and overview REST APIs (RF-05)`.
 
@@ -570,7 +570,7 @@ ruff clean. Commit: `feat(compliance): compliance framework, version, section, r
 - Consumes: everything from Tasks 2–9.
 - Produces: green end-to-end proof; documented endpoints; pushed branch + PR.
 
-- [ ] **Step 1: Write the failing/verifying end-to-end test**
+- [x] **Step 1: Write the failing/verifying end-to-end test**
 
 `tests/e2e/test_compliance_framework_acceptance.py`:
 - `test_full_compliance_framework_journey` (spec §43 Step 14 / §44 DoD):
@@ -590,11 +590,11 @@ ruff clean. Commit: `feat(compliance): compliance framework, version, section, r
 - `test_cross_tenant_compliance_isolation` — tenant B's framework, version, section and requirement are 404 from tenant A on get/patch/activate/archive/retire/delete/applicability; tenant A cannot create a version under tenant B's framework (404), a section under tenant B's version (404), or a requirement under tenant B's version (404); tenant A cannot reference tenant B's section in a create (400 `COMPLIANCE_REQUIREMENT_SECTION_INVALID`) — spec §28/§38 security matrix for every major entity.
 - `test_requirement_retirement_preserves_history` — two requirements, retire one, delete-section attempt on its section → 409 (requirement rows persist), list still returns the retired row, counts move but total never drops silently (spec §18/§40).
 
-- [ ] **Step 2: Run it**
+- [x] **Step 2: Run it**
 
 `uv run pytest tests/e2e/test_compliance_framework_acceptance.py -q` → PASS. If RED: debug with systematic-debugging before proceeding.
 
-- [ ] **Step 3: Full acceptance sweep**
+- [x] **Step 3: Full acceptance sweep**
 
 - `uv run pytest -q` → entire suite green (no RF-01–RF-04 / Asset Discovery regression).
 - `uv run ruff check .` → clean; `uv run ruff format --check .` on touched files.
@@ -602,11 +602,11 @@ ruff clean. Commit: `feat(compliance): compliance framework, version, section, r
 - `uv run python -m app.seed` twice → idempotent (exactly 1 `AI-GOV` framework, 1 version, 3 requirements after each run).
 - Verify OpenAPI: all 16 RF-05 paths appear in `app.openapi()` paths and the operation count is 139.
 
-- [ ] **Step 4: Update README**
+- [x] **Step 4: Update README**
 
 Add compliance endpoints to the README endpoint list (`/api/v1/compliance/frameworks` + `/{id}`/`activate`/`archive`/`versions`, `/api/v1/compliance/framework-versions/{id}` + `activate`/`retire`/`sections`/`requirements`, `/api/v1/compliance/sections/{id}`, `/api/v1/compliance/requirements/{id}` + `activate`/`retire`/`applicability`, `/api/v1/compliance/overview`), a one-line RF-05 mention (framework → version → requirement catalog with applicability and audit trail), and tick `[x] RF-05 Compliance Framework & Requirements` in the status checklist.
 
-- [ ] **Step 5: Commit, push, open PR**
+- [x] **Step 5: Commit, push, open PR**
 
 Commit `feat(compliance): implement framework and requirements management` (spec §48's recommended boundary — no RF-06 work). Check off tasks in this plan file (`docs: check off RF-05 plan tasks`). Push `feature/rf05-compliance-frameworks` to `origin`. Open a PR against `main` with a summary of RF-05 scope + rulings. Expected: PR created; local suite green.
 
