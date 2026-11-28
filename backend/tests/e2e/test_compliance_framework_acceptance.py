@@ -20,7 +20,7 @@ counts without ever shrinking the total.
 """
 
 from datetime import date
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 
@@ -85,7 +85,7 @@ def _framework(client, **overrides) -> dict:
 def _version(client, framework_id: str, **overrides) -> dict:
     payload = {
         "version": "2023",
-        "release_date": "2023-10-01",
+        "release_date": "2023-12-18",
         "effective_date": "2023-12-18",
         "description": "First edition",
     }
@@ -587,6 +587,46 @@ def test_cross_tenant_compliance_isolation(db, client):
             response = getattr(client, method)(path, json=payload)
         assert response.status_code == 404, f"{method} {path}: {response.text}"
         assert _error(response)["code"] == code, f"{method} {path}: {response.text}"
+
+    # the control that makes those rows meaningful: an id that exists nowhere is
+    # answered exactly like another tenant's id -- same status, same error code,
+    # for all four entity types (spec §28/§38, Ruling 9). Without this, the
+    # cross-tenant 404s above could hide a leak that merely differs in shape.
+    unknown_id = uuid4()
+    unknown_cases = [
+        (
+            "framework",
+            f"{FRAMEWORKS}/{unknown_id}",
+            f"{FRAMEWORKS}/{b_framework.id}",
+            "COMPLIANCE_FRAMEWORK_NOT_FOUND",
+        ),
+        (
+            "version",
+            f"{VERSIONS}/{unknown_id}",
+            f"{VERSIONS}/{b_version.id}",
+            "COMPLIANCE_FRAMEWORK_VERSION_NOT_FOUND",
+        ),
+        (
+            "section",
+            f"{SECTIONS}/{unknown_id}",
+            f"{SECTIONS}/{b_section.id}",
+            "COMPLIANCE_REQUIREMENT_SECTION_NOT_FOUND",
+        ),
+        (
+            "requirement",
+            f"{REQUIREMENTS}/{unknown_id}",
+            f"{REQUIREMENTS}/{b_requirement.id}",
+            "COMPLIANCE_REQUIREMENT_NOT_FOUND",
+        ),
+    ]
+    for entity, unknown_path, cross_tenant_path, code in unknown_cases:
+        unknown = client.get(unknown_path)
+        cross_tenant = client.get(cross_tenant_path)
+        assert unknown.status_code == 404, f"{entity} {unknown_path}: {unknown.text}"
+        assert _error(unknown)["code"] == code, f"{entity} {unknown_path}: {unknown.text}"
+        # indistinguishable: unknown id and another tenant's id answer identically
+        assert unknown.status_code == cross_tenant.status_code, entity
+        assert _error(unknown)["code"] == _error(cross_tenant)["code"], entity
 
     # cross-tenant references inside a create are indistinguishable from
     # cross-version ones: the same 400, never a 404 (Ruling 9)
