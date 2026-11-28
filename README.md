@@ -32,6 +32,7 @@ Specs: `docs/features/model-inventory/spec.md`, `docs/features/model-inventory/v
   [x] RF-02 AI Risk Assessment
   [x] RF-03 Risk Scoring & Prioritization
   [x] RF-04 Risk Treatment & Mitigation
+  [x] RF-05 Compliance Framework & Requirements
 ```
 
 ## Prerequisites
@@ -101,7 +102,23 @@ Endpoints: `/health`, `/api/v1/models`, `/api/v1/models/{model_id}`,
 `/api/v1/treatments/{treatment_id}/residual-assessments`,
 `/api/v1/treatment-actions/{action_id}`,
 `/api/v1/treatment-actions/{action_id}/complete`,
-`/api/v1/treatment-actions/{action_id}/cancel`
+`/api/v1/treatment-actions/{action_id}/cancel`,
+`/api/v1/compliance/frameworks`,
+`/api/v1/compliance/frameworks/{framework_id}`,
+`/api/v1/compliance/frameworks/{framework_id}/activate`,
+`/api/v1/compliance/frameworks/{framework_id}/archive`,
+`/api/v1/compliance/frameworks/{framework_id}/versions`,
+`/api/v1/compliance/framework-versions/{version_id}`,
+`/api/v1/compliance/framework-versions/{version_id}/activate`,
+`/api/v1/compliance/framework-versions/{version_id}/retire`,
+`/api/v1/compliance/framework-versions/{version_id}/sections`,
+`/api/v1/compliance/framework-versions/{version_id}/requirements`,
+`/api/v1/compliance/sections/{section_id}`,
+`/api/v1/compliance/requirements/{requirement_id}`,
+`/api/v1/compliance/requirements/{requirement_id}/activate`,
+`/api/v1/compliance/requirements/{requirement_id}/retire`,
+`/api/v1/compliance/requirements/{requirement_id}/applicability`,
+`/api/v1/compliance/overview`
 (OpenAPI at `/docs`).
 
 Risk & Compliance Management: RF-01 ships the risk register and its
@@ -135,5 +152,11 @@ with recorded reasons, snapshot the *expected* residual risk through the
 RF-03 engine (20 Critical → expected 8 Medium, never claimed as actual),
 filter the register by treatment state, and read the treatment overview —
 every treatment decision captured in the governance audit trail.
+
+RF-05 adds the compliance requirement catalog: framework → version →
+requirement with hierarchical sections, applicability (`not_applicable`
+requires a reason), priority, search/filter, per-framework and overview
+counts, an idempotent synthetic AI-GOV seed, and a full audit trail —
+tenant-isolated throughout.
 
 Lint: `uv run ruff check .` and `uv run ruff format .` (from `backend/`).
