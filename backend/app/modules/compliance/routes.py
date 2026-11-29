@@ -22,14 +22,6 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.db import get_db
 from app.modules.compliance import repository
-from app.modules.compliance.enums import (
-    ComplianceFrameworkStatus,
-    ComplianceFrameworkType,
-    ComplianceFrameworkVersionStatus,
-    ComplianceRequirementApplicability,
-    ComplianceRequirementPriority,
-    ComplianceRequirementStatus,
-)
 from app.modules.compliance.errors import InvalidComplianceQueryError
 from app.modules.compliance.schemas import (
     ComplianceFrameworkCreate,
@@ -271,8 +263,8 @@ def list_frameworks(
     db: Annotated[Session, Depends(get_db)],
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
-    framework_type: ComplianceFrameworkType | None = None,
-    status: ComplianceFrameworkStatus | None = None,
+    framework_type: str | None = None,
+    status: str | None = None,
     publisher: Annotated[str | None, Query(max_length=255)] = None,
     search: Annotated[str | None, Query(max_length=255)] = None,
     sort_by: str = "created_at",
@@ -369,7 +361,7 @@ def list_framework_versions(
     db: Annotated[Session, Depends(get_db)],
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
-    status: ComplianceFrameworkVersionStatus | None = None,
+    status: str | None = None,
     sort_by: str = "created_at",
     sort_order: str = "desc",
 ) -> ComplianceFrameworkVersionListResponse:
@@ -504,9 +496,9 @@ def list_requirements(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
     section_id: UUID | None = None,
-    status: ComplianceRequirementStatus | None = None,
-    applicability: ComplianceRequirementApplicability | None = None,
-    priority: ComplianceRequirementPriority | None = None,
+    status: str | None = None,
+    applicability: str | None = None,
+    priority: str | None = None,
     code: Annotated[str | None, Query(max_length=64)] = None,
     search: Annotated[str | None, Query(max_length=255)] = None,
     sort_by: str = "code",
