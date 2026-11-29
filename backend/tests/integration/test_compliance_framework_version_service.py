@@ -212,6 +212,64 @@ def test_update_version_changes_dates_with_audit(db):
     assert event.after_state["retirement_date"] == date(2027, 1, 1).isoformat()
 
 
+def test_update_version_clears_date_with_explicit_null(db):
+    service = _service(db)
+    framework = _framework(db)
+    version = service.create_version(framework.id, _version_payload())
+
+    service.update_version(
+        version.id, ComplianceFrameworkVersionUpdate(retirement_date=date(2027, 1, 1))
+    )
+    db.refresh(version)
+    assert version.retirement_date == date(2027, 1, 1)
+
+    cleared = service.update_version(
+        version.id, ComplianceFrameworkVersionUpdate(retirement_date=None)
+    )
+    assert cleared.retirement_date is None
+
+    db.refresh(version)
+    assert version.retirement_date is None
+
+    events = _version_events(db, version.id)
+    assert [event.event_type for event in events] == [
+        "compliance.framework_version_created",
+        "compliance.framework_version_updated",
+        "compliance.framework_version_updated",
+    ]
+    assert events[-1].changed_fields == ["retirement_date"]
+    assert events[-1].before_state["retirement_date"] == date(2027, 1, 1).isoformat()
+    assert events[-1].after_state["retirement_date"] is None
+
+
+def test_update_version_cleared_date_still_validates_remaining_pair(db):
+    service = _service(db)
+    framework = _framework(db)
+    version = service.create_version(
+        framework.id,
+        _version_payload(release_date=date(2022, 6, 1), effective_date=date(2023, 1, 1)),
+    )
+
+    # Clearing release_date does not exempt the remaining
+    # effective_date/retirement_date pair from the inequality rule.
+    with pytest.raises(ComplianceError) as exc:
+        service.update_version(
+            version.id,
+            ComplianceFrameworkVersionUpdate(
+                release_date=None, retirement_date=date(2022, 12, 1)
+            ),
+        )
+    assert exc.value.http_status == 400
+    assert "effective_date" in str(exc.value)
+    assert "retirement_date" in str(exc.value)
+
+    db.refresh(version)
+    assert version.release_date == date(2022, 6, 1)
+    assert version.effective_date == date(2023, 1, 1)
+    assert version.retirement_date is None
+    assert _version_event_types(db, version.id) == ["compliance.framework_version_created"]
+
+
 def test_update_version_rejects_label_change(db):
     with pytest.raises(ValidationError):
         ComplianceFrameworkVersionUpdate(version="2024")

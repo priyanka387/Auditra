@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from datetime import date
 from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session
@@ -339,18 +340,16 @@ class ComplianceFrameworkService:
 
         before_state = version_audit_state(version)
         changed: list[str] = []
-        if payload.release_date is not None and payload.release_date != version.release_date:
-            version.release_date = payload.release_date
-            changed.append("release_date")
-        if payload.effective_date is not None and payload.effective_date != version.effective_date:
-            version.effective_date = payload.effective_date
-            changed.append("effective_date")
-        if (
-            payload.retirement_date is not None
-            and payload.retirement_date != version.retirement_date
-        ):
-            version.retirement_date = payload.retirement_date
-            changed.append("retirement_date")
+        # The nullable dates are clearable: an explicitly supplied ``null``
+        # (present in ``model_fields_set``) removes the stored value, while
+        # an omitted field keeps it (plan Ruling 16 amendment).
+        for field in ("release_date", "effective_date", "retirement_date"):
+            if field not in payload.model_fields_set:
+                continue
+            new_value = getattr(payload, field)
+            if new_value != getattr(version, field):
+                setattr(version, field, new_value)
+                changed.append(field)
         if payload.description is not None and payload.description != version.description:
             version.description = payload.description
             changed.append("description")
@@ -441,20 +440,20 @@ class ComplianceFrameworkService:
         """Payload-over-stored date rules (Ruling 10), checked before mutation.
 
         A PATCH supplies only some dates; the untouched ones keep their
-        stored value. The effective triple must still satisfy
-        ``release_date <= effective_date <= retirement_date``.
+        stored value, while an explicitly supplied ``null`` clears it. The
+        effective values must still satisfy ``release_date <=
+        effective_date <= retirement_date`` wherever both members of a
+        pair are present.
         """
-        release = (
-            payload.release_date if payload.release_date is not None else version.release_date
-        )
-        effective = (
-            payload.effective_date if payload.effective_date is not None else version.effective_date
-        )
-        retirement = (
-            payload.retirement_date
-            if payload.retirement_date is not None
-            else version.retirement_date
-        )
+
+        def effective_value(field: str) -> date | None:
+            if field in payload.model_fields_set:
+                return getattr(payload, field)
+            return getattr(version, field)
+
+        release = effective_value("release_date")
+        effective = effective_value("effective_date")
+        retirement = effective_value("retirement_date")
         if release is not None and effective is not None and release > effective:
             raise ComplianceError("release_date must be on or before effective_date")
         if effective is not None and retirement is not None and effective > retirement:

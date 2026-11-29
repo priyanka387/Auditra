@@ -226,6 +226,25 @@ def test_framework_list_filters(client):
     assert _error(bad_sort)["code"] == "COMPLIANCE_QUERY_INVALID"
 
 
+def test_framework_enum_filters_case_insensitive(client):
+    framework = _framework(client, code="iso-27001", framework_type="standard")
+    _activate_framework(client, framework["id"])
+
+    by_type = client.get(FRAMEWORKS_API, params={"framework_type": "STANDARD"})
+    assert by_type.status_code == 200, by_type.text
+    body = by_type.json()
+    assert body["total"] == 1
+    assert body["items"][0]["code"] == "ISO-27001"
+
+    by_status = client.get(FRAMEWORKS_API, params={"status": "ACTIVE"})
+    assert by_status.status_code == 200, by_status.text
+    assert by_status.json()["total"] == 1
+
+    bogus = client.get(FRAMEWORKS_API, params={"status": "not_a_status"})
+    assert bogus.status_code == 400
+    assert _error(bogus)["code"] == "COMPLIANCE_QUERY_INVALID"
+
+
 def test_patch_framework_updates_name(client):
     framework = _framework(client)
 
@@ -342,6 +361,61 @@ def test_versions_nested_list_under_framework(client):
     counts = {item["version"]: item["requirement_count"] for item in body["items"]}
     assert counts == {"1.0": 2, "2.0": 0}
     assert {item["id"] for item in body["items"]} == {first["id"], second["id"]}
+
+
+def test_version_get_and_patch_behavior(client):
+    framework = _framework(client)
+    version = _version(
+        client,
+        framework["id"],
+        release_date="2023-01-01",
+        effective_date="2023-02-01",
+        retirement_date="2024-06-01",
+    )
+
+    detail = client.get(f"{VERSIONS_API}/{version['id']}")
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["id"] == version["id"]
+    assert body["framework_id"] == framework["id"]
+    assert body["version"] == "1.0"
+    assert body["status"] == "draft"
+    assert body["release_date"] == "2023-01-01"
+    assert body["effective_date"] == "2023-02-01"
+    assert body["retirement_date"] == "2024-06-01"
+    assert body["requirement_count"] == 0
+
+    filtered = client.get(
+        f"{FRAMEWORKS_API}/{framework['id']}/versions", params={"status": "DRAFT"}
+    )
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 1
+
+    missing = client.get(f"{VERSIONS_API}/{uuid4()}")
+    assert missing.status_code == 404
+    assert _error(missing)["code"] == "COMPLIANCE_FRAMEWORK_VERSION_NOT_FOUND"
+
+    patched = client.patch(
+        f"{VERSIONS_API}/{version['id']}", json={"retirement_date": "2028-01-01"}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["retirement_date"] == "2028-01-01"
+    persisted = client.get(f"{VERSIONS_API}/{version['id']}").json()
+    assert persisted["retirement_date"] == "2028-01-01"
+
+    inverted = client.patch(
+        f"{VERSIONS_API}/{version['id']}", json={"retirement_date": "2023-01-15"}
+    )
+    assert inverted.status_code == 400
+    assert _error(inverted)["code"] == "COMPLIANCE_ERROR"
+    unchanged = client.get(f"{VERSIONS_API}/{version['id']}").json()
+    assert unchanged["retirement_date"] == "2028-01-01"
+
+    cleared = client.patch(
+        f"{VERSIONS_API}/{version['id']}", json={"retirement_date": None}
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["retirement_date"] is None
 
 
 # --- requirement sections -----------------------------------------------------
@@ -596,6 +670,34 @@ def test_requirement_list_filters_and_search(client):
     )
     assert bad_sort.status_code == 400
     assert _error(bad_sort)["code"] == "COMPLIANCE_QUERY_INVALID"
+
+
+def test_requirement_enum_filters_case_insensitive(client):
+    framework = _framework(client)
+    version = _version(client, framework["id"])
+    requirement = _requirement(client, version["id"], code="req-a", priority="high")
+    assert (
+        client.post(
+            f"{REQUIREMENTS_API}/{requirement['id']}/applicability",
+            json={"applicability": "applicable"},
+        ).status_code
+        == 200
+    )
+
+    by_priority = client.get(
+        f"{VERSIONS_API}/{version['id']}/requirements", params={"priority": "HIGH"}
+    )
+    assert by_priority.status_code == 200, by_priority.text
+    assert by_priority.json()["total"] == 1
+    assert by_priority.json()["items"][0]["code"] == "REQ-A"
+
+    by_applicability = client.get(
+        f"{VERSIONS_API}/{version['id']}/requirements",
+        params={"applicability": "APPLICABLE"},
+    )
+    assert by_applicability.status_code == 200, by_applicability.text
+    assert by_applicability.json()["total"] == 1
+    assert by_applicability.json()["items"][0]["code"] == "REQ-A"
 
 
 def test_requirement_detail_includes_context_labels(client):

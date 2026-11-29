@@ -17,21 +17,16 @@ from app.modules.asset_discovery.routes import assets_router as discovery_assets
 from app.modules.asset_discovery.routes import router as discovery_source_router
 from app.modules.asset_discovery.routes import runs_router as discovery_runs_router
 from app.modules.audit.routes import router as audit_router
+
+# isort: off
 from app.modules.compliance.routes import (
     compliance_router,
-)
-from app.modules.compliance.routes import (
     frameworks_router as compliance_frameworks_router,
-)
-from app.modules.compliance.routes import (
     requirements_router as compliance_requirements_router,
-)
-from app.modules.compliance.routes import (
     sections_router as compliance_sections_router,
-)
-from app.modules.compliance.routes import (
     versions_router as compliance_versions_router,
 )
+# isort: on
 from app.modules.model_discovery.routes import router as model_discovery_router
 from app.modules.model_inventory.api import (
     agent_model_router,
