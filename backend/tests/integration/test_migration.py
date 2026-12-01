@@ -1044,6 +1044,63 @@ def test_compliance_tables_exist(database):
         engine.dispose()
 
 
+def test_compliance_control_tables_exist(database):
+    """RF-06 adds the control management tables (migration 0020)."""
+    engine = sa.create_engine(settings.database_url, poolclass=sa.pool.NullPool)
+    control_tables = (
+        "compliance_control_categories",
+        "compliance_controls",
+        "compliance_control_requirement_mappings",
+    )
+    try:
+        insp = sa.inspect(engine)
+        for table in control_tables:
+            assert insp.has_table(table), table
+
+        control_columns = {c["name"] for c in insp.get_columns("compliance_controls")}
+        assert {"objective", "scope_description", "category_id", "owner"} <= control_columns
+
+        mapping_columns = {
+            c["name"] for c in insp.get_columns("compliance_control_requirement_mappings")
+        }
+        assert {"mapping_type", "coverage", "rationale", "created_by"} <= mapping_columns
+
+        control_fks = {
+            fk["constrained_columns"][0]: fk["referred_table"]
+            for fk in insp.get_foreign_keys("compliance_controls")
+        }
+        assert control_fks["category_id"] == "compliance_control_categories"
+
+        mapping_fks = {
+            fk["constrained_columns"][0]: fk["referred_table"]
+            for fk in insp.get_foreign_keys("compliance_control_requirement_mappings")
+        }
+        assert mapping_fks["control_id"] == "compliance_controls"
+        assert mapping_fks["requirement_id"] == "compliance_requirements"
+
+        category_unique = {
+            c["name"]: c for c in insp.get_unique_constraints("compliance_control_categories")
+        }
+        assert category_unique["uq_compliance_control_categories_tenant_code"]["column_names"] == [
+            "tenant_id",
+            "code",
+        ]
+        control_unique = {c["name"]: c for c in insp.get_unique_constraints("compliance_controls")}
+        assert control_unique["uq_compliance_controls_tenant_code"]["column_names"] == [
+            "tenant_id",
+            "code",
+        ]
+        mapping_unique = {
+            c["name"]: c
+            for c in insp.get_unique_constraints("compliance_control_requirement_mappings")
+        }
+        assert mapping_unique["uq_compliance_control_requirement_mappings_tenant_ctrl_req"][
+            "column_names"
+        ] == ["tenant_id", "control_id", "requirement_id"]
+    finally:
+        engine.dispose()
+
+
 def test_risk_treatment_migration_downgrade_and_upgrade(database):
     """RF-04 migration 0018 is reversible without touching earlier tables."""
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))

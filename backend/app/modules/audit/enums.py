@@ -64,6 +64,19 @@ class AuditEventType(StrEnum):
     COMPLIANCE_REQUIREMENT_ACTIVATED = "compliance.requirement_activated"
     COMPLIANCE_REQUIREMENT_RETIRED = "compliance.requirement_retired"
     COMPLIANCE_REQUIREMENT_APPLICABILITY_CHANGED = "compliance.requirement_applicability_changed"
+    COMPLIANCE_CONTROL_CREATED = "compliance.control_created"
+    COMPLIANCE_CONTROL_UPDATED = "compliance.control_updated"
+    COMPLIANCE_CONTROL_ACTIVATED = "compliance.control_activated"
+    COMPLIANCE_CONTROL_DEACTIVATED = "compliance.control_deactivated"
+    COMPLIANCE_CONTROL_RETIRED = "compliance.control_retired"
+    COMPLIANCE_CONTROL_CATEGORY_CREATED = "compliance.control_category_created"
+    COMPLIANCE_CONTROL_CATEGORY_UPDATED = "compliance.control_category_updated"
+    COMPLIANCE_CONTROL_CATEGORY_DELETED = "compliance.control_category_deleted"
+    COMPLIANCE_CONTROL_REQUIREMENT_MAPPED = "compliance.control_requirement_mapped"
+    COMPLIANCE_CONTROL_REQUIREMENT_MAPPING_UPDATED = (
+        "compliance.control_requirement_mapping_updated"
+    )
+    COMPLIANCE_CONTROL_REQUIREMENT_UNMAPPED = "compliance.control_requirement_unmapped"
 
 
 EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
