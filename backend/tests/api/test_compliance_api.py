@@ -864,6 +864,13 @@ def test_overview_returns_six_metrics(client):
         "applicable_requirements",
         "under_review_requirements",
         "not_applicable_requirements",
+        # RF-06 Ruling 15: control coverage rollup rides along
+        "total_controls",
+        "active_controls",
+        "mapped_requirements",
+        "unmapped_requirements",
+        "partially_covered_requirements",
+        "controls_without_mappings",
     }
     assert all(isinstance(value, int) and value >= 0 for value in body.values())
     assert body["active_frameworks"] == 1
@@ -872,6 +879,14 @@ def test_overview_returns_six_metrics(client):
     assert body["applicable_requirements"] == 1
     assert body["under_review_requirements"] == 1
     assert body["not_applicable_requirements"] == 1
+    # RF-06 Ruling 15: keys are present from Task 3 on; the route merge
+    # that populates them lands in Task 8, so they read zero here
+    assert body["total_controls"] == 0
+    assert body["active_controls"] == 0
+    assert body["mapped_requirements"] == 0
+    assert body["unmapped_requirements"] == 0
+    assert body["partially_covered_requirements"] == 0
+    assert body["controls_without_mappings"] == 0
 
 
 # --- OpenAPI contract ---------------------------------------------------------
