@@ -26,6 +26,7 @@ from app.modules.compliance.enums import (
 )
 from app.modules.compliance.errors import (
     ComplianceError,
+    DuplicateComplianceControlCategoryError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -33,12 +34,15 @@ from app.modules.compliance.errors import (
     InvalidComplianceQueryError,
 )
 from app.modules.compliance.models import (
+    ComplianceControl,
+    ComplianceControlCategory,
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
     ComplianceRequirementSection,
 )
 from app.modules.compliance.schemas import (
+    ComplianceControlCategoryFilter,
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
     ComplianceRequirementFilter,
@@ -320,9 +324,7 @@ def list_versions(
 ) -> tuple[list[ComplianceFrameworkVersion], int]:
     conditions = _version_conditions(tenant_id, framework_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceFrameworkVersion).where(*conditions)
-        )
+        db.scalar(select(func.count()).select_from(ComplianceFrameworkVersion).where(*conditions))
         or 0
     )
 
@@ -471,9 +473,7 @@ def list_sections(
     with the id as a deterministic tiebreak (Ruling 15)."""
     conditions = _section_conditions(tenant_id, framework_version_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceRequirementSection).where(*conditions)
-        )
+        db.scalar(select(func.count()).select_from(ComplianceRequirementSection).where(*conditions))
         or 0
     )
     items = list(
@@ -604,9 +604,7 @@ def _requirement_conditions(
     if filters.status is not None:
         conditions.append(ComplianceRequirement.status == filters.status.value)
     if filters.applicability is not None:
-        conditions.append(
-            ComplianceRequirement.applicability == filters.applicability.value
-        )
+        conditions.append(ComplianceRequirement.applicability == filters.applicability.value)
     if filters.priority is not None:
         conditions.append(ComplianceRequirement.priority == filters.priority.value)
     if filters.code is not None:
@@ -631,10 +629,7 @@ def list_requirements(
 ) -> tuple[list[ComplianceRequirement], int]:
     conditions = _requirement_conditions(tenant_id, framework_version_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceRequirement).where(*conditions)
-        )
-        or 0
+        db.scalar(select(func.count()).select_from(ComplianceRequirement).where(*conditions)) or 0
     )
 
     sort_column = REQUIREMENT_SORT_COLUMNS.get(filters.sort_by)
@@ -699,8 +694,7 @@ def count_active_versions(db: Session, tenant_id: UUID) -> int:
             .select_from(ComplianceFrameworkVersion)
             .where(
                 ComplianceFrameworkVersion.tenant_id == tenant_id,
-                ComplianceFrameworkVersion.status
-                == ComplianceFrameworkVersionStatus.ACTIVE.value,
+                ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
             )
         )
         or 0
@@ -727,9 +721,112 @@ def requirement_applicability_distribution(db: Session, tenant_id: UUID) -> dict
         .where(
             ComplianceRequirement.tenant_id == tenant_id,
             ComplianceFrameworkVersion.tenant_id == tenant_id,
-            ComplianceFrameworkVersion.status
-            == ComplianceFrameworkVersionStatus.ACTIVE.value,
+            ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
         )
         .group_by(ComplianceRequirement.applicability)
     ).all()
     return {applicability: int(total) for applicability, total in rows}
+
+
+# --- RF-06 control categories ------------------------------------------------
+
+
+CATEGORY_SORT_COLUMNS = {
+    "created_at": ComplianceControlCategory.created_at,
+    "updated_at": ComplianceControlCategory.updated_at,
+    "name": ComplianceControlCategory.name,
+    "code": ComplianceControlCategory.code,
+}
+
+
+def create_control_category(db: Session, **fields) -> ComplianceControlCategory:
+    category = ComplianceControlCategory(**fields)
+    db.add(category)
+    return category
+
+
+def get_control_category(
+    db: Session, tenant_id: UUID, category_id: UUID
+) -> ComplianceControlCategory | None:
+    return db.scalar(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.id == category_id,
+        )
+    )
+
+
+def find_control_category_by_code(
+    db: Session, tenant_id: UUID, code: str
+) -> ComplianceControlCategory | None:
+    """Exact-match lookup on the normalized code (Ruling 5)."""
+    return db.scalar(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.code == code,
+        )
+    )
+
+
+def list_control_categories(
+    db: Session, tenant_id: UUID, filters: ComplianceControlCategoryFilter
+) -> tuple[list[ComplianceControlCategory], int]:
+    conditions = [ComplianceControlCategory.tenant_id == tenant_id]
+    total = (
+        db.scalar(select(func.count()).select_from(ComplianceControlCategory).where(*conditions))
+        or 0
+    )
+
+    sort_column = CATEGORY_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceControlCategory)
+            .where(*conditions)
+            .order_by(ordering, ComplianceControlCategory.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def count_category_controls(db: Session, tenant_id: UUID, category_id: UUID) -> int:
+    """Controls directly attached to the category, across all statuses."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceControl)
+            .where(
+                ComplianceControl.tenant_id == tenant_id,
+                ComplianceControl.category_id == category_id,
+            )
+        )
+        or 0
+    )
+
+
+def delete_control_category(db: Session, category: ComplianceControlCategory) -> None:
+    db.delete(category)
+
+
+def commit_control_category(db: Session) -> None:
+    """Persist a category mutation.
+
+    The ``(tenant_id, code)`` unique index rejects a second category when
+    two requests race past the service's pre-check — that is the
+    invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_control_categories_tenant_code" in str(exc.orig):
+            raise DuplicateComplianceControlCategoryError(
+                "control category code already exists"
+            ) from None
+        raise ComplianceError("control category could not be saved") from exc

@@ -1,5 +1,5 @@
-"""Compliance Framework & Requirement services (RF-05): CRUD, lifecycle, tenant
-isolation, audit.
+"""Compliance Framework & Requirement services (RF-05) plus control
+management (RF-06): CRUD, lifecycle, tenant isolation, audit.
 
 Follows the RF-01/RF-03/RF-04 pattern: tenant-scoped entity lookups
 (unknown and cross-tenant ids are indistinguishable 404s), the state
@@ -7,6 +7,10 @@ machine validated *before* any mutation, governance events staged with
 ``AuditService.record_event`` in the same transaction, then a single
 commit. Duplicate framework codes are pre-checked and race-safe via the
 repository's IntegrityError fallback (Ruling 5).
+
+``ComplianceControlService`` (RF-06) owns control categories now and
+controls from Task 5; ``ComplianceControlMappingService`` (RF-06,
+Task 6) owns requirement mappings and the coverage rollup.
 """
 
 from __future__ import annotations
@@ -31,12 +35,15 @@ from app.modules.compliance.enums import (
     ComplianceRequirementStatus,
 )
 from app.modules.compliance.errors import (
+    ComplianceControlCategoryNotEmptyError,
+    ComplianceControlCategoryNotFoundError,
     ComplianceError,
     ComplianceFrameworkNotFoundError,
     ComplianceFrameworkVersionNotFoundError,
     ComplianceRequirementNotFoundError,
     ComplianceRequirementSectionNotEmptyError,
     ComplianceRequirementSectionNotFoundError,
+    DuplicateComplianceControlCategoryError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -47,12 +54,16 @@ from app.modules.compliance.errors import (
     InvalidComplianceRequirementStatusError,
 )
 from app.modules.compliance.models import (
+    ComplianceControlCategory,
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
     ComplianceRequirementSection,
 )
 from app.modules.compliance.schemas import (
+    ComplianceControlCategoryCreate,
+    ComplianceControlCategoryFilter,
+    ComplianceControlCategoryUpdate,
     ComplianceFrameworkCreate,
     ComplianceFrameworkFilter,
     ComplianceFrameworkUpdate,
@@ -120,6 +131,16 @@ def requirement_audit_state(requirement: ComplianceRequirement) -> dict:
         "priority": requirement.priority,
         "applicability": requirement.applicability,
         "applicability_reason": requirement.applicability_reason,
+    }
+
+
+def control_category_audit_state(category: ComplianceControlCategory) -> dict:
+    """Governance-relevant projection of a control category (spec §13:
+    structure only — deliberately no ``created_by``)."""
+    return {
+        "code": category.code,
+        "name": category.name,
+        "description": category.description,
     }
 
 
@@ -191,16 +212,10 @@ class ComplianceFrameworkService:
         exclusively through active versions (Ruling 11), so retired and
         draft editions never inflate the metrics.
         """
-        distribution = repository.requirement_applicability_distribution(
-            self.db, self.tenant_id
-        )
+        distribution = repository.requirement_applicability_distribution(self.db, self.tenant_id)
         return ComplianceOverviewResponse(
-            active_frameworks=repository.count_active_frameworks(
-                self.db, self.tenant_id
-            ),
-            active_framework_versions=repository.count_active_versions(
-                self.db, self.tenant_id
-            ),
+            active_frameworks=repository.count_active_frameworks(self.db, self.tenant_id),
+            active_framework_versions=repository.count_active_versions(self.db, self.tenant_id),
             total_requirements=sum(distribution.values()),
             applicable_requirements=distribution.get(
                 ComplianceRequirementApplicability.APPLICABLE.value, 0
@@ -563,9 +578,7 @@ class ComplianceRequirementService:
                 "parent section is not in this framework version"
             )
         if (
-            repository.find_section(
-                self.db, self.tenant_id, framework_version_id, payload.code
-            )
+            repository.find_section(self.db, self.tenant_id, framework_version_id, payload.code)
             is not None
         ):
             raise DuplicateComplianceRequirementSectionError(
@@ -696,8 +709,7 @@ class ComplianceRequirementService:
             if child_count:
                 blockers.append(f"{child_count} child section(s)")
             raise ComplianceRequirementSectionNotEmptyError(
-                f"section '{section_id}' cannot be deleted: still holds "
-                + " and ".join(blockers)
+                f"section '{section_id}' cannot be deleted: still holds " + " and ".join(blockers)
             )
 
         # Capture the projection before the row disappears, and stage the
@@ -745,9 +757,7 @@ class ComplianceRequirementService:
                 "section is not in this framework version"
             )
         if (
-            repository.find_requirement(
-                self.db, self.tenant_id, framework_version_id, payload.code
-            )
+            repository.find_requirement(self.db, self.tenant_id, framework_version_id, payload.code)
             is not None
         ):
             raise DuplicateComplianceRequirementError(
@@ -779,9 +789,7 @@ class ComplianceRequirementService:
             after_state=requirement_audit_state(requirement),
             metadata={
                 "framework_version_id": str(framework_version_id),
-                "section_id": (
-                    str(payload.section_id) if payload.section_id is not None else None
-                ),
+                "section_id": (str(payload.section_id) if payload.section_id is not None else None),
             },
         )
         repository.commit_requirement(self.db)
@@ -798,9 +806,7 @@ class ComplianceRequirementService:
     ) -> tuple[list[ComplianceRequirement], int]:
         # The version 404 comes first, then the tenant-scoped page.
         self._version_entity(framework_version_id)
-        return repository.list_requirements(
-            self.db, self.tenant_id, framework_version_id, filters
-        )
+        return repository.list_requirements(self.db, self.tenant_id, framework_version_id, filters)
 
     def update_requirement(
         self,
@@ -1044,9 +1050,7 @@ class ComplianceRequirementService:
     def _requirement_entity(self, requirement_id: UUID) -> ComplianceRequirement:
         requirement = repository.get_requirement(self.db, self.tenant_id, requirement_id)
         if requirement is None:
-            raise ComplianceRequirementNotFoundError(
-                f"requirement '{requirement_id}' not found"
-            )
+            raise ComplianceRequirementNotFoundError(f"requirement '{requirement_id}' not found")
         return requirement
 
     def _log_requirement(
@@ -1059,12 +1063,189 @@ class ComplianceRequirementService:
             message,
             extra={
                 "compliance_requirement_id": str(requirement.id),
-                "compliance_framework_version_id": str(
-                    requirement.framework_version_id
-                ),
+                "compliance_framework_version_id": str(requirement.framework_version_id),
                 "tenant_id": str(self.tenant_id),
                 "code": requirement.code,
                 "status": requirement.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+
+class ComplianceControlService:
+    """RF-06 control management: categories now (spec §12/§13), controls
+    from Task 5.
+
+    Authorization is tenant isolation plus validation (Ruling 3): every
+    lookup is tenant-scoped, unknown and cross-tenant ids are the same
+    404, and a category can only be deleted while it holds no controls
+    (spec §13, Ruling 10).
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        request_id: str | None = None,
+        actor: str | None = None,
+        source: str = "api",
+    ) -> None:
+        self.db = db
+        self.tenant_id = tenant_id
+        self.request_id = request_id
+        self.actor = actor
+        self.audit = AuditService(db, tenant_id, request_id=request_id, actor=actor, source=source)
+
+    # --- categories -----------------------------------------------------------
+
+    def create_category(
+        self, payload: ComplianceControlCategoryCreate
+    ) -> ComplianceControlCategory:
+        if (
+            repository.find_control_category_by_code(self.db, self.tenant_id, payload.code)
+            is not None
+        ):
+            raise DuplicateComplianceControlCategoryError(
+                f"control category code '{payload.code}' already exists"
+            )
+
+        # Structure, not authored content: no created_by (spec §13).
+        category = repository.create_control_category(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_CONTROL_CATEGORY_CREATED,
+            resource_type="compliance_control_category",
+            resource_id=str(category.id),
+            after_state=control_category_audit_state(category),
+        )
+        repository.commit_control_category(self.db)
+        self._log_category("compliance control category created", category, ["created"])
+        return category
+
+    def get_category(self, category_id: UUID) -> ComplianceControlCategory:
+        return self._category_entity(category_id)
+
+    def list_categories(
+        self, filters: ComplianceControlCategoryFilter
+    ) -> tuple[list[ComplianceControlCategory], int]:
+        return repository.list_control_categories(self.db, self.tenant_id, filters)
+
+    def update_category(
+        self,
+        category_id: UUID,
+        payload: ComplianceControlCategoryUpdate,
+    ) -> ComplianceControlCategory:
+        category = self._category_entity(category_id)
+
+        if (
+            payload.code is not None
+            and payload.code != category.code
+            and repository.find_control_category_by_code(self.db, self.tenant_id, payload.code)
+            is not None
+        ):
+            raise DuplicateComplianceControlCategoryError(
+                f"control category code '{payload.code}' already exists"
+            )
+
+        before_state = control_category_audit_state(category)
+        changed: list[str] = []
+        if payload.code is not None and payload.code != category.code:
+            category.code = payload.code
+            changed.append("code")
+        if payload.name is not None and payload.name != category.name:
+            category.name = payload.name
+            changed.append("name")
+        if payload.description is not None and payload.description != category.description:
+            category.description = payload.description
+            changed.append("description")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_CONTROL_CATEGORY_UPDATED,
+                resource_type="compliance_control_category",
+                resource_id=str(category.id),
+                before_state=before_state,
+                after_state=control_category_audit_state(category),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_control_category(self.db)
+        self._log_category("compliance control category updated", category, changed)
+        return category
+
+    def delete_category(self, category_id: UUID) -> None:
+        category = self._category_entity(category_id)
+        control_count = repository.count_category_controls(self.db, self.tenant_id, category_id)
+        if control_count:
+            # Ruling 10: the message names the blocker.
+            raise ComplianceControlCategoryNotEmptyError(
+                f"control category '{category_id}' cannot be deleted: "
+                f"still holds {control_count} control(s)"
+            )
+
+        # Capture the projection before the row disappears, and stage the
+        # event before the delete so both ride the same transaction.
+        before_state = control_category_audit_state(category)
+        code = category.code
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_CONTROL_CATEGORY_DELETED,
+            resource_type="compliance_control_category",
+            resource_id=str(category_id),
+            before_state=before_state,
+        )
+        repository.delete_control_category(self.db, category)
+        repository.commit_control_category(self.db)
+        self._log_category_values(
+            "compliance control category deleted",
+            category_id=category_id,
+            code=code,
+            changed=["deleted"],
+        )
+
+    # --- helpers ---------------------------------------------------------------
+
+    def _category_entity(self, category_id: UUID) -> ComplianceControlCategory:
+        category = repository.get_control_category(self.db, self.tenant_id, category_id)
+        if category is None:
+            raise ComplianceControlCategoryNotFoundError(
+                f"control category '{category_id}' not found"
+            )
+        return category
+
+    def _log_category(
+        self,
+        message: str,
+        category: ComplianceControlCategory,
+        changed: Sequence[str],
+    ) -> None:
+        self._log_category_values(
+            message,
+            category_id=category.id,
+            code=category.code,
+            changed=changed,
+        )
+
+    def _log_category_values(
+        self,
+        message: str,
+        *,
+        category_id: UUID,
+        code: str,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_control_category_id": str(category_id),
+                "tenant_id": str(self.tenant_id),
+                "code": code,
                 "changed_fields": changed,
                 "request_id": self.request_id,
             },
