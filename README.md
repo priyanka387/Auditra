@@ -33,6 +33,7 @@ Specs: `docs/features/model-inventory/spec.md`, `docs/features/model-inventory/v
   [x] RF-03 Risk Scoring & Prioritization
   [x] RF-04 Risk Treatment & Mitigation
   [x] RF-05 Compliance Framework & Requirements
+  [x] RF-06 Control Management & Requirement Mapping
 ```
 
 ## Prerequisites
@@ -118,7 +119,18 @@ Endpoints: `/health`, `/api/v1/models`, `/api/v1/models/{model_id}`,
 `/api/v1/compliance/requirements/{requirement_id}/activate`,
 `/api/v1/compliance/requirements/{requirement_id}/retire`,
 `/api/v1/compliance/requirements/{requirement_id}/applicability`,
-`/api/v1/compliance/overview`
+`/api/v1/compliance/overview`,
+`/api/v1/compliance/controls`,
+`/api/v1/compliance/controls/{control_id}`,
+`/api/v1/compliance/controls/{control_id}/activate`,
+`/api/v1/compliance/controls/{control_id}/deactivate`,
+`/api/v1/compliance/controls/{control_id}/retire`,
+`/api/v1/compliance/controls/{control_id}/requirements`,
+`/api/v1/compliance/control-categories`,
+`/api/v1/compliance/control-categories/{category_id}`,
+`/api/v1/compliance/control-mappings/{mapping_id}`,
+`/api/v1/compliance/requirements/{requirement_id}/controls`,
+`/api/v1/compliance/requirement-coverage`
 (OpenAPI at `/docs`).
 
 Risk & Compliance Management: RF-01 ships the risk register and its
@@ -157,6 +169,14 @@ RF-05 adds the compliance requirement catalog: framework → version →
 requirement with hierarchical sections, applicability (`not_applicable`
 requires a reason), priority, search/filter, per-framework and overview
 counts, an idempotent synthetic AI-GOV seed, and a full audit trail —
+tenant-isolated throughout.
+
+RF-06 adds the control management library: categorize and own controls
+(type, implementation, frequency, scope), drive the draft → active →
+inactive → retired lifecycle, map controls ↔ requirements N:N with
+PRIMARY/SUPPORTING and FULL/PARTIAL coverage plus rationale, and read
+requirement coverage, control coverage and unmapped identification with
+six overview metrics — every mutation recorded in the audit trail,
 tenant-isolated throughout.
 
 Lint: `uv run ruff check .` and `uv run ruff format .` (from `backend/`).
