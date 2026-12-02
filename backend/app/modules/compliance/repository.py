@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from app.modules.compliance.enums import (
 from app.modules.compliance.errors import (
     ComplianceError,
     DuplicateComplianceControlCategoryError,
+    DuplicateComplianceControlError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -36,6 +37,7 @@ from app.modules.compliance.errors import (
 from app.modules.compliance.models import (
     ComplianceControl,
     ComplianceControlCategory,
+    ComplianceControlRequirementMapping,
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
@@ -43,6 +45,7 @@ from app.modules.compliance.models import (
 )
 from app.modules.compliance.schemas import (
     ComplianceControlCategoryFilter,
+    ComplianceControlFilter,
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
     ComplianceRequirementFilter,
@@ -830,3 +833,146 @@ def commit_control_category(db: Session) -> None:
                 "control category code already exists"
             ) from None
         raise ComplianceError("control category could not be saved") from exc
+
+
+# --- RF-06 controls -----------------------------------------------------------
+
+
+CONTROL_SORT_COLUMNS = {
+    "created_at": ComplianceControl.created_at,
+    "updated_at": ComplianceControl.updated_at,
+    "name": ComplianceControl.name,
+    "code": ComplianceControl.code,
+}
+
+
+def create_control(db: Session, **fields) -> ComplianceControl:
+    control = ComplianceControl(**fields)
+    db.add(control)
+    return control
+
+
+def get_control(db: Session, tenant_id: UUID, control_id: UUID) -> ComplianceControl | None:
+    return db.scalar(
+        select(ComplianceControl).where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.id == control_id,
+        )
+    )
+
+
+def find_control_by_code(db: Session, tenant_id: UUID, code: str) -> ComplianceControl | None:
+    """Exact-match lookup on the normalized code (Ruling 5)."""
+    return db.scalar(
+        select(ComplianceControl).where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.code == code,
+        )
+    )
+
+
+def _control_conditions(tenant_id: UUID, filters: ComplianceControlFilter) -> list:
+    conditions = [ComplianceControl.tenant_id == tenant_id]
+    if filters.category_id is not None:
+        conditions.append(ComplianceControl.category_id == filters.category_id)
+    if filters.status is not None:
+        conditions.append(ComplianceControl.status == filters.status.value)
+    if filters.control_type is not None:
+        conditions.append(ComplianceControl.control_type == filters.control_type.value)
+    if filters.implementation_type is not None:
+        conditions.append(
+            ComplianceControl.implementation_type == filters.implementation_type.value
+        )
+    if filters.frequency is not None:
+        conditions.append(ComplianceControl.frequency == filters.frequency.value)
+    if filters.owner is not None:
+        # Owner is a free-text label: exact match, case-sensitive.
+        conditions.append(ComplianceControl.owner == filters.owner)
+    if filters.search is not None:
+        term = f"%{filters.search}%"
+        conditions.append(
+            or_(
+                ComplianceControl.code.ilike(term),
+                ComplianceControl.name.ilike(term),
+                ComplianceControl.objective.ilike(term),
+                ComplianceControl.description.ilike(term),
+            )
+        )
+    if filters.framework_id is not None:
+        # A control "belongs to" a framework through any of its mappings
+        # (Ruling 17): EXISTS over mappings → requirements → versions.
+        conditions.append(
+            exists(
+                select(ComplianceControlRequirementMapping.id)
+                .join(
+                    ComplianceRequirement,
+                    ComplianceControlRequirementMapping.requirement_id == ComplianceRequirement.id,
+                )
+                .join(
+                    ComplianceFrameworkVersion,
+                    ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+                )
+                .where(
+                    ComplianceControlRequirementMapping.control_id == ComplianceControl.id,
+                    ComplianceControlRequirementMapping.tenant_id == tenant_id,
+                    ComplianceFrameworkVersion.framework_id == filters.framework_id,
+                )
+            )
+        )
+    return conditions
+
+
+def list_controls(
+    db: Session, tenant_id: UUID, filters: ComplianceControlFilter
+) -> tuple[list[ComplianceControl], int]:
+    conditions = _control_conditions(tenant_id, filters)
+    total = db.scalar(select(func.count()).select_from(ComplianceControl).where(*conditions)) or 0
+
+    sort_column = CONTROL_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceControl)
+            .where(*conditions)
+            .order_by(ordering, ComplianceControl.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def control_categories_for(
+    db: Session, tenant_id: UUID, category_ids: Sequence[UUID]
+) -> dict[UUID, ComplianceControlCategory]:
+    """One query per page for the list labels (spec §35)."""
+    wanted = set(category_ids)
+    if not wanted:
+        return {}
+    rows = db.scalars(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.id.in_(wanted),
+        )
+    ).all()
+    return {category.id: category for category in rows}
+
+
+def commit_control(db: Session) -> None:
+    """Persist a control mutation.
+
+    The ``(tenant_id, code)`` unique index rejects a second control when
+    two requests race past the service's pre-check — that is the
+    invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_controls_tenant_code" in str(exc.orig):
+            raise DuplicateComplianceControlError("control code already exists") from None
+        raise ComplianceError("control could not be saved") from exc

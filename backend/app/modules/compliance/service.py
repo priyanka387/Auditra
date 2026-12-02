@@ -26,9 +26,11 @@ from app.modules.audit.enums import AuditEventType
 from app.modules.audit.service import AuditService
 from app.modules.compliance import repository
 from app.modules.compliance.enums import (
+    CONTROL_TRANSITIONS,
     FRAMEWORK_TRANSITIONS,
     REQUIREMENT_TRANSITIONS,
     VERSION_TRANSITIONS,
+    ComplianceControlStatus,
     ComplianceFrameworkStatus,
     ComplianceFrameworkVersionStatus,
     ComplianceRequirementApplicability,
@@ -37,6 +39,7 @@ from app.modules.compliance.enums import (
 from app.modules.compliance.errors import (
     ComplianceControlCategoryNotEmptyError,
     ComplianceControlCategoryNotFoundError,
+    ComplianceControlNotFoundError,
     ComplianceError,
     ComplianceFrameworkNotFoundError,
     ComplianceFrameworkVersionNotFoundError,
@@ -44,16 +47,20 @@ from app.modules.compliance.errors import (
     ComplianceRequirementSectionNotEmptyError,
     ComplianceRequirementSectionNotFoundError,
     DuplicateComplianceControlCategoryError,
+    DuplicateComplianceControlError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
     DuplicateComplianceRequirementSectionError,
+    InvalidComplianceControlCategoryError,
+    InvalidComplianceControlStatusError,
     InvalidComplianceFrameworkStatusError,
     InvalidComplianceFrameworkVersionStatusError,
     InvalidComplianceRequirementSectionError,
     InvalidComplianceRequirementStatusError,
 )
 from app.modules.compliance.models import (
+    ComplianceControl,
     ComplianceControlCategory,
     ComplianceFramework,
     ComplianceFrameworkVersion,
@@ -64,6 +71,9 @@ from app.modules.compliance.schemas import (
     ComplianceControlCategoryCreate,
     ComplianceControlCategoryFilter,
     ComplianceControlCategoryUpdate,
+    ComplianceControlCreate,
+    ComplianceControlFilter,
+    ComplianceControlUpdate,
     ComplianceFrameworkCreate,
     ComplianceFrameworkFilter,
     ComplianceFrameworkUpdate,
@@ -141,6 +151,23 @@ def control_category_audit_state(category: ComplianceControlCategory) -> dict:
         "code": category.code,
         "name": category.name,
         "description": category.description,
+    }
+
+
+def control_audit_state(control: ComplianceControl) -> dict:
+    """Governance-relevant projection of a control for audit state."""
+    return {
+        "code": control.code,
+        "name": control.name,
+        "objective": control.objective,
+        "description": control.description,
+        "control_type": control.control_type,
+        "implementation_type": control.implementation_type,
+        "status": control.status,
+        "owner": control.owner,
+        "frequency": control.frequency,
+        "scope_description": control.scope_description,
+        "category_id": control.category_id,
     }
 
 
@@ -1209,7 +1236,223 @@ class ComplianceControlService:
             changed=["deleted"],
         )
 
+    # --- controls --------------------------------------------------------------
+
+    def create_control(self, payload: ComplianceControlCreate) -> ComplianceControl:
+        # A payload category reference is validated in the caller's
+        # tenant: unknown and cross-tenant ids are the same 400 (the
+        # Ruling 11 sibling for payload refs).
+        if payload.category_id is not None:
+            self._require_category(payload.category_id)
+        if repository.find_control_by_code(self.db, self.tenant_id, payload.code) is not None:
+            raise DuplicateComplianceControlError(f"control code '{payload.code}' already exists")
+
+        control = repository.create_control(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            code=payload.code,
+            name=payload.name,
+            objective=payload.objective,
+            description=payload.description,
+            control_type=payload.control_type.value,
+            implementation_type=payload.implementation_type.value,
+            status=ComplianceControlStatus.DRAFT.value,
+            owner=payload.owner,
+            frequency=payload.frequency.value if payload.frequency is not None else None,
+            scope_description=payload.scope_description,
+            category_id=payload.category_id,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_CONTROL_CREATED,
+            resource_type="compliance_control",
+            resource_id=str(control.id),
+            after_state=control_audit_state(control),
+            metadata={
+                "category_id": (
+                    str(payload.category_id) if payload.category_id is not None else None
+                )
+            },
+        )
+        repository.commit_control(self.db)
+        self._log_control("compliance control created", control, ["created"])
+        return control
+
+    def get_control(self, control_id: UUID) -> ComplianceControl:
+        return self._control_entity(control_id)
+
+    def list_controls(
+        self, filters: ComplianceControlFilter
+    ) -> tuple[list[ComplianceControl], int]:
+        return repository.list_controls(self.db, self.tenant_id, filters)
+
+    def update_control(
+        self,
+        control_id: UUID,
+        payload: ComplianceControlUpdate,
+    ) -> ComplianceControl:
+        control = self._control_entity(control_id)
+
+        # Ruling 9: an explicit null clears a nullable field, so the
+        # category reference is validated whenever it is present and
+        # non-None (a null simply detaches).
+        category_in_payload = "category_id" in payload.model_fields_set
+        if category_in_payload and payload.category_id is not None:
+            self._require_category(payload.category_id)
+        if (
+            payload.code is not None
+            and payload.code != control.code
+            and repository.find_control_by_code(self.db, self.tenant_id, payload.code) is not None
+        ):
+            raise DuplicateComplianceControlError(f"control code '{payload.code}' already exists")
+
+        before_state = control_audit_state(control)
+        changed: list[str] = []
+        if payload.code is not None and payload.code != control.code:
+            control.code = payload.code
+            changed.append("code")
+        if payload.name is not None and payload.name != control.name:
+            control.name = payload.name
+            changed.append("name")
+        if payload.objective is not None and payload.objective != control.objective:
+            control.objective = payload.objective
+            changed.append("objective")
+        if payload.control_type is not None and payload.control_type.value != control.control_type:
+            control.control_type = payload.control_type.value
+            changed.append("control_type")
+        if (
+            payload.implementation_type is not None
+            and payload.implementation_type.value != control.implementation_type
+        ):
+            control.implementation_type = payload.implementation_type.value
+            changed.append("implementation_type")
+        # Nullable fields: applied only when explicitly present, so an
+        # omitted key leaves the stored value and an explicit null clears
+        # it (Ruling 9).
+        if "description" in payload.model_fields_set and payload.description != control.description:
+            control.description = payload.description
+            changed.append("description")
+        if "frequency" in payload.model_fields_set:
+            new_frequency = payload.frequency.value if payload.frequency is not None else None
+            if new_frequency != control.frequency:
+                control.frequency = new_frequency
+                changed.append("frequency")
+        if "owner" in payload.model_fields_set and payload.owner != control.owner:
+            control.owner = payload.owner
+            changed.append("owner")
+        if (
+            "scope_description" in payload.model_fields_set
+            and payload.scope_description != control.scope_description
+        ):
+            control.scope_description = payload.scope_description
+            changed.append("scope_description")
+        if category_in_payload and payload.category_id != control.category_id:
+            control.category_id = payload.category_id
+            changed.append("category_id")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_CONTROL_UPDATED,
+                resource_type="compliance_control",
+                resource_id=str(control.id),
+                before_state=before_state,
+                after_state=control_audit_state(control),
+                changed_fields=sorted(changed),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_control(self.db)
+        self._log_control("compliance control updated", control, changed)
+        return control
+
+    # --- lifecycle --------------------------------------------------------------
+
+    def activate_control(self, control_id: UUID) -> ComplianceControl:
+        return self._transition(
+            control_id,
+            ComplianceControlStatus.ACTIVE,
+            AuditEventType.COMPLIANCE_CONTROL_ACTIVATED,
+            "activated",
+        )
+
+    def deactivate_control(self, control_id: UUID) -> ComplianceControl:
+        return self._transition(
+            control_id,
+            ComplianceControlStatus.INACTIVE,
+            AuditEventType.COMPLIANCE_CONTROL_DEACTIVATED,
+            "deactivated",
+        )
+
+    def retire_control(self, control_id: UUID) -> ComplianceControl:
+        return self._transition(
+            control_id,
+            ComplianceControlStatus.RETIRED,
+            AuditEventType.COMPLIANCE_CONTROL_RETIRED,
+            "retired",
+        )
+
+    def _transition(
+        self,
+        control_id: UUID,
+        target: ComplianceControlStatus,
+        event_type: AuditEventType,
+        verb: str,
+    ) -> ComplianceControl:
+        control = self._control_entity(control_id)
+        if target not in CONTROL_TRANSITIONS[control.status]:
+            raise InvalidComplianceControlStatusError(
+                f"control '{control_id}' cannot move to '{target}' from '{control.status}'"
+            )
+
+        before_state = control_audit_state(control)
+        control.status = target.value
+        self.audit.record_event(
+            event_type=event_type,
+            resource_type="compliance_control",
+            resource_id=str(control.id),
+            before_state=before_state,
+            after_state=control_audit_state(control),
+            changed_fields=["status"],
+        )
+        repository.commit_control(self.db)
+        self._log_control(f"compliance control {verb}", control, ["status"])
+        return control
+
     # --- helpers ---------------------------------------------------------------
+
+    def _control_entity(self, control_id: UUID) -> ComplianceControl:
+        control = repository.get_control(self.db, self.tenant_id, control_id)
+        if control is None:
+            raise ComplianceControlNotFoundError(f"control '{control_id}' not found")
+        return control
+
+    def _require_category(self, category_id: UUID) -> ComplianceControlCategory:
+        category = repository.get_control_category(self.db, self.tenant_id, category_id)
+        if category is None:
+            # Constant message: unknown and cross-tenant references are
+            # indistinguishable (Ruling 11's sibling for payload refs).
+            raise InvalidComplianceControlCategoryError(
+                "control category does not exist in this organization"
+            )
+        return category
+
+    def _log_control(
+        self,
+        message: str,
+        control: ComplianceControl,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_control_id": str(control.id),
+                "tenant_id": str(self.tenant_id),
+                "code": control.code,
+                "status": control.status,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
 
     def _category_entity(self, category_id: UUID) -> ComplianceControlCategory:
         category = repository.get_control_category(self.db, self.tenant_id, category_id)
