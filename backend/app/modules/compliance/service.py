@@ -192,6 +192,23 @@ def control_requirement_mapping_audit_state(
     }
 
 
+def rollup_requirement_coverage(counts: dict[str, int]) -> str:
+    """Derive a requirement's coverage rollup from its mapping counts
+    (spec §25, Ruling 12 — read-time only, never persisted).
+
+    ``unmapped`` when nothing is mapped; ``full`` only when at least one
+    PRIMARY mapping exists and no mapping is PARTIAL; anything else
+    (supporting-only, or any partial) is ``partial`` — the conservative
+    reading, since mapping coverage is never a compliance verdict
+    (spec §25/§37).
+    """
+    if counts.get("total", 0) == 0:
+        return "unmapped"
+    if counts.get("primary", 0) >= 1 and counts.get("partial", 0) == 0:
+        return "full"
+    return "partial"
+
+
 class ComplianceFrameworkService:
     """The RF-05 framework register and its draft → active → archived lifecycle.
 
@@ -1308,6 +1325,21 @@ class ComplianceControlService:
     ) -> tuple[list[ComplianceControl], int]:
         return repository.list_controls(self.db, self.tenant_id, filters)
 
+    def control_coverage(self, control_id: UUID) -> dict[str, int]:
+        """The spec §27 coverage summary for one control: mapped
+        requirements, their primary/supporting split, and how many
+        distinct frameworks those requirements span."""
+        self._control_entity(control_id)
+        counts = repository.control_coverage_counts(
+            self.db, self.tenant_id, [control_id]
+        ).get(control_id, {"mapped": 0, "primary": 0, "supporting": 0, "frameworks": 0})
+        return {
+            "mapped_requirements": counts["mapped"],
+            "primary_mappings": counts["primary"],
+            "supporting_mappings": counts["supporting"],
+            "frameworks_covered": counts["frameworks"],
+        }
+
     def update_control(
         self,
         control_id: UUID,
@@ -1616,6 +1648,33 @@ class ComplianceControlMappingService:
         return repository.list_requirement_mappings(
             self.db, self.tenant_id, requirement_id, filters
         )
+
+    def requirement_coverage(self, requirement_id: UUID) -> dict:
+        """The spec §25 mapping-coverage rollup for one requirement.
+
+        Counts every mapping row, then applies ``rollup_requirement_coverage``
+        (Ruling 12) — read-time only, never persisted, and never phrased as
+        a compliance verdict (spec §25/§37).
+        """
+        self._requirement_entity(requirement_id)
+        counts = repository.requirement_mapping_counts(
+            self.db, self.tenant_id, [requirement_id]
+        ).get(
+            requirement_id,
+            {"total": 0, "primary": 0, "supporting": 0, "full": 0, "partial": 0},
+        )
+        return {
+            "mapped_control_count": counts["total"],
+            "primary_control_count": counts["primary"],
+            "supporting_control_count": counts["supporting"],
+            "full_coverage_count": counts["full"],
+            "partial_coverage_count": counts["partial"],
+            "coverage": rollup_requirement_coverage(counts),
+        }
+
+    def get_coverage_metrics(self) -> dict[str, int]:
+        """The six RF-06 overview numbers (spec §37, Ruling 15)."""
+        return repository.coverage_metrics(self.db, self.tenant_id)
 
     # --- update ----------------------------------------------------------------
 
