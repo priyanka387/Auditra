@@ -308,12 +308,13 @@ def test_full_compliance_framework_journey(db, client):
         "applicable_requirements": 0,
         "under_review_requirements": 0,
         "not_applicable_requirements": 1,
-        # RF-06 Ruling 15: keys present from Task 3 on; Task 8's route
-        # merge populates them (zero until then)
+        # RF-06 Ruling 15: merged at the route layer since Task 8 — the
+        # journey creates no controls, so its single requirement reads
+        # unmapped
         "total_controls": 0,
         "active_controls": 0,
         "mapped_requirements": 0,
-        "unmapped_requirements": 0,
+        "unmapped_requirements": 1,
         "partially_covered_requirements": 0,
         "controls_without_mappings": 0,
     }

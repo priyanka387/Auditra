@@ -21,6 +21,9 @@ from app.modules.audit.routes import router as audit_router
 # isort: off
 from app.modules.compliance.routes import (
     compliance_router,
+    control_categories_router as compliance_control_categories_router,
+    control_mappings_router as compliance_control_mappings_router,
+    controls_router as compliance_controls_router,
     frameworks_router as compliance_frameworks_router,
     requirements_router as compliance_requirements_router,
     sections_router as compliance_sections_router,
@@ -141,6 +144,9 @@ def create_app() -> FastAPI:
     app.include_router(compliance_versions_router)
     app.include_router(compliance_sections_router)
     app.include_router(compliance_requirements_router)
+    app.include_router(compliance_controls_router)
+    app.include_router(compliance_control_categories_router)
+    app.include_router(compliance_control_mappings_router)
     app.include_router(compliance_router)
     app.include_router(audit_router)
     return app

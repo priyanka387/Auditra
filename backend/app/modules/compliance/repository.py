@@ -818,6 +818,27 @@ def count_category_controls(db: Session, tenant_id: UUID, category_id: UUID) -> 
     )
 
 
+def category_control_counts(
+    db: Session, tenant_id: UUID, category_ids: Sequence[UUID]
+) -> dict[UUID, int]:
+    """One GROUP BY for a whole page of category control counts (§44).
+
+    Categories without controls are absent; callers fill in the zero.
+    """
+    wanted = set(category_ids)
+    if not wanted:
+        return {}
+    rows = db.execute(
+        select(ComplianceControl.category_id, func.count(ComplianceControl.id))
+        .where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.category_id.in_(wanted),
+        )
+        .group_by(ComplianceControl.category_id)
+    ).all()
+    return {category_id: int(count) for category_id, count in rows}
+
+
 def delete_control_category(db: Session, category: ComplianceControlCategory) -> None:
     db.delete(category)
 

@@ -879,12 +879,13 @@ def test_overview_returns_six_metrics(client):
     assert body["applicable_requirements"] == 1
     assert body["under_review_requirements"] == 1
     assert body["not_applicable_requirements"] == 1
-    # RF-06 Ruling 15: keys are present from Task 3 on; the route merge
-    # that populates them lands in Task 8, so they read zero here
+    # RF-06 (Ruling 15) merged at the route layer since Task 8: this RF-05
+    # journey creates no controls, so the control counters stay zero and
+    # all three requirements land in the unmapped bucket
     assert body["total_controls"] == 0
     assert body["active_controls"] == 0
     assert body["mapped_requirements"] == 0
-    assert body["unmapped_requirements"] == 0
+    assert body["unmapped_requirements"] == 3
     assert body["partially_covered_requirements"] == 0
     assert body["controls_without_mappings"] == 0
 
