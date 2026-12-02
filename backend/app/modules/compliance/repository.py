@@ -28,6 +28,7 @@ from app.modules.compliance.errors import (
     ComplianceError,
     DuplicateComplianceControlCategoryError,
     DuplicateComplianceControlError,
+    DuplicateComplianceControlRequirementMappingError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -46,8 +47,10 @@ from app.modules.compliance.models import (
 from app.modules.compliance.schemas import (
     ComplianceControlCategoryFilter,
     ComplianceControlFilter,
+    ComplianceControlRequirementMappingFilter,
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
+    ComplianceRequirementControlFilter,
     ComplianceRequirementFilter,
     ComplianceRequirementSectionFilter,
 )
@@ -976,3 +979,236 @@ def commit_control(db: Session) -> None:
         if "uq_compliance_controls_tenant_code" in str(exc.orig):
             raise DuplicateComplianceControlError("control code already exists") from None
         raise ComplianceError("control could not be saved") from exc
+
+
+# --- control ↔ requirement mappings (RF-06 Task 6) ----------------------------
+
+# Mapping lists are audit ordered: when the link was made and when it last
+# moved — nothing user-authored to scan by.
+MAPPING_SORT_COLUMNS = {
+    "created_at": ComplianceControlRequirementMapping.created_at,
+    "updated_at": ComplianceControlRequirementMapping.updated_at,
+}
+
+
+def create_control_requirement_mapping(
+    db: Session, **fields
+) -> ComplianceControlRequirementMapping:
+    mapping = ComplianceControlRequirementMapping(**fields)
+    db.add(mapping)
+    return mapping
+
+
+def get_control_requirement_mapping(
+    db: Session, tenant_id: UUID, mapping_id: UUID
+) -> ComplianceControlRequirementMapping | None:
+    return db.scalar(
+        select(ComplianceControlRequirementMapping).where(
+            ComplianceControlRequirementMapping.tenant_id == tenant_id,
+            ComplianceControlRequirementMapping.id == mapping_id,
+        )
+    )
+
+
+def find_control_requirement_mapping(
+    db: Session,
+    tenant_id: UUID,
+    control_id: UUID,
+    requirement_id: UUID,
+) -> ComplianceControlRequirementMapping | None:
+    """Exact lookup on the pair the unique index protects (Ruling 5:
+    the pre-check exists for the error message, the index for the race)."""
+    return db.scalar(
+        select(ComplianceControlRequirementMapping).where(
+            ComplianceControlRequirementMapping.tenant_id == tenant_id,
+            ComplianceControlRequirementMapping.control_id == control_id,
+            ComplianceControlRequirementMapping.requirement_id == requirement_id,
+        )
+    )
+
+
+def _control_mapping_labels(stmt):
+    """Control-centric page: mapping rows joined to the requirement,
+    its version and its framework so the route can render labels
+    without N+1 lookups (RF-05 label pattern)."""
+    return (
+        stmt.join(
+            ComplianceRequirement,
+            ComplianceControlRequirementMapping.requirement_id == ComplianceRequirement.id,
+        )
+        .join(
+            ComplianceFrameworkVersion,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .join(
+            ComplianceFramework,
+            ComplianceFrameworkVersion.framework_id == ComplianceFramework.id,
+        )
+    )
+
+
+def _control_mapping_conditions(
+    tenant_id: UUID,
+    control_id: UUID,
+    filters: ComplianceControlRequirementMappingFilter,
+) -> list:
+    mapping = ComplianceControlRequirementMapping
+    conditions = [mapping.tenant_id == tenant_id, mapping.control_id == control_id]
+    if filters.mapping_type is not None:
+        conditions.append(mapping.mapping_type == filters.mapping_type.value)
+    if filters.coverage is not None:
+        conditions.append(mapping.coverage == filters.coverage.value)
+    # Framework narrowing runs on the joined version (Ruling 17): a
+    # mapping inherits its framework through the requirement.
+    if filters.framework_id is not None:
+        conditions.append(ComplianceFramework.id == filters.framework_id)
+    if filters.framework_version_id is not None:
+        conditions.append(
+            ComplianceFrameworkVersion.id == filters.framework_version_id
+        )
+    return conditions
+
+
+def list_control_mappings(
+    db: Session,
+    tenant_id: UUID,
+    control_id: UUID,
+    filters: ComplianceControlRequirementMappingFilter,
+) -> tuple[list, int]:
+    mapping = ComplianceControlRequirementMapping
+    conditions = _control_mapping_conditions(tenant_id, control_id, filters)
+    total = (
+        db.scalar(
+            _control_mapping_labels(select(func.count()).select_from(mapping)).where(
+                *conditions
+            )
+        )
+        or 0
+    )
+
+    sort_column = MAPPING_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+
+    # Flat labeled columns: every response field (mapping + labels) is
+    # one attribute on the row, so the route validates with
+    # ``from_attributes=True`` straight off this result.
+    stmt = _control_mapping_labels(
+        select(
+            mapping.id,
+            mapping.tenant_id,
+            mapping.control_id,
+            mapping.requirement_id,
+            mapping.mapping_type,
+            mapping.coverage,
+            mapping.rationale,
+            mapping.created_by,
+            mapping.created_at,
+            mapping.updated_at,
+            ComplianceRequirement.code.label("requirement_code"),
+            ComplianceRequirement.title.label("requirement_title"),
+            ComplianceRequirement.status.label("requirement_status"),
+            ComplianceFramework.id.label("framework_id"),
+            ComplianceFramework.code.label("framework_code"),
+            ComplianceFramework.name.label("framework_name"),
+            ComplianceFrameworkVersion.version.label("framework_version"),
+        )
+    ).where(*conditions)
+    rows = db.execute(
+        stmt.order_by(ordering, mapping.id)
+        .offset((filters.page - 1) * filters.page_size)
+        .limit(filters.page_size)
+    ).all()
+    return list(rows), total
+
+
+def list_requirement_mappings(
+    db: Session,
+    tenant_id: UUID,
+    requirement_id: UUID,
+    filters: ComplianceRequirementControlFilter,
+) -> tuple[list, int]:
+    """Requirement-centric page (Ruling 17): control labels only — no
+    framework filters exist on this filter model at all."""
+    mapping = ComplianceControlRequirementMapping
+    conditions = [mapping.tenant_id == tenant_id, mapping.requirement_id == requirement_id]
+    if filters.mapping_type is not None:
+        conditions.append(mapping.mapping_type == filters.mapping_type.value)
+    if filters.coverage is not None:
+        conditions.append(mapping.coverage == filters.coverage.value)
+    total = (
+        db.scalar(
+            select(func.count())
+            .select_from(mapping)
+            .join(
+                ComplianceControl,
+                mapping.control_id == ComplianceControl.id,
+            )
+            .where(*conditions)
+        )
+        or 0
+    )
+
+    sort_column = MAPPING_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+
+    stmt = (
+        select(
+            mapping.id,
+            mapping.tenant_id,
+            mapping.control_id,
+            mapping.requirement_id,
+            mapping.mapping_type,
+            mapping.coverage,
+            mapping.rationale,
+            mapping.created_by,
+            mapping.created_at,
+            mapping.updated_at,
+            ComplianceControl.code.label("control_code"),
+            ComplianceControl.name.label("control_name"),
+            ComplianceControl.control_type.label("control_type"),
+            ComplianceControl.status.label("control_status"),
+            ComplianceControl.owner.label("control_owner"),
+        )
+        .join(
+            ComplianceControl,
+            mapping.control_id == ComplianceControl.id,
+        )
+        .where(*conditions)
+    )
+    rows = db.execute(
+        stmt.order_by(ordering, mapping.id)
+        .offset((filters.page - 1) * filters.page_size)
+        .limit(filters.page_size)
+    ).all()
+    return list(rows), total
+
+
+def delete_control_requirement_mapping(
+    db: Session, mapping: ComplianceControlRequirementMapping
+) -> None:
+    db.delete(mapping)
+
+
+def commit_control_requirement_mapping(db: Session) -> None:
+    """Persist a mapping mutation.
+
+    The ``(tenant_id, control_id, requirement_id)`` unique index rejects
+    a second mapping of the same pair when two requests race past the
+    service's pre-check — that is the invariant working, so it maps to
+    409. Any other integrity failure means a referenced row vanished;
+    roll back rather than keep a half-applied change (a delete's stray
+    IntegrityError lands here as the generic 400 too).
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_control_requirement_mappings_tenant_ctrl_req" in str(exc.orig):
+            raise DuplicateComplianceControlRequirementMappingError(
+                "control is already mapped to this requirement"
+            ) from None
+        raise ComplianceError("control requirement mapping could not be saved") from exc

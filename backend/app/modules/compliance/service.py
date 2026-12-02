@@ -40,6 +40,7 @@ from app.modules.compliance.errors import (
     ComplianceControlCategoryNotEmptyError,
     ComplianceControlCategoryNotFoundError,
     ComplianceControlNotFoundError,
+    ComplianceControlRequirementMappingNotFoundError,
     ComplianceError,
     ComplianceFrameworkNotFoundError,
     ComplianceFrameworkVersionNotFoundError,
@@ -48,6 +49,7 @@ from app.modules.compliance.errors import (
     ComplianceRequirementSectionNotFoundError,
     DuplicateComplianceControlCategoryError,
     DuplicateComplianceControlError,
+    DuplicateComplianceControlRequirementMappingError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -62,6 +64,7 @@ from app.modules.compliance.errors import (
 from app.modules.compliance.models import (
     ComplianceControl,
     ComplianceControlCategory,
+    ComplianceControlRequirementMapping,
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
@@ -73,6 +76,9 @@ from app.modules.compliance.schemas import (
     ComplianceControlCategoryUpdate,
     ComplianceControlCreate,
     ComplianceControlFilter,
+    ComplianceControlRequirementMappingCreate,
+    ComplianceControlRequirementMappingFilter,
+    ComplianceControlRequirementMappingUpdate,
     ComplianceControlUpdate,
     ComplianceFrameworkCreate,
     ComplianceFrameworkFilter,
@@ -82,6 +88,7 @@ from app.modules.compliance.schemas import (
     ComplianceFrameworkVersionUpdate,
     ComplianceOverviewResponse,
     ComplianceRequirementApplicabilityUpdate,
+    ComplianceRequirementControlFilter,
     ComplianceRequirementCreate,
     ComplianceRequirementFilter,
     ComplianceRequirementSectionCreate,
@@ -168,6 +175,20 @@ def control_audit_state(control: ComplianceControl) -> dict:
         "frequency": control.frequency,
         "scope_description": control.scope_description,
         "category_id": control.category_id,
+    }
+
+
+def control_requirement_mapping_audit_state(
+    mapping: ComplianceControlRequirementMapping,
+) -> dict:
+    """Governance-relevant projection of a control↔requirement mapping
+    (spec §40: the pair plus its classification is the whole story)."""
+    return {
+        "control_id": mapping.control_id,
+        "requirement_id": mapping.requirement_id,
+        "mapping_type": mapping.mapping_type,
+        "coverage": mapping.coverage,
+        "rationale": mapping.rationale,
     }
 
 
@@ -1489,6 +1510,260 @@ class ComplianceControlService:
                 "compliance_control_category_id": str(category_id),
                 "tenant_id": str(self.tenant_id),
                 "code": code,
+                "changed_fields": changed,
+                "request_id": self.request_id,
+            },
+        )
+
+
+class ComplianceControlMappingService:
+    """RF-06 control ↔ requirement mapping (spec §14–§18, §30–§32).
+
+    Same authorization shape as the other compliance services: tenant
+    isolation plus validation (Ruling 3). A mapping may only be created
+    while neither side is retired (Ruling 11 for the control, spec §42.4
+    for the requirement) — a draft control maps fine because the
+    recommended order is create → map → activate (spec §49).
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        request_id: str | None = None,
+        actor: str | None = None,
+        source: str = "api",
+    ) -> None:
+        self.db = db
+        self.tenant_id = tenant_id
+        self.request_id = request_id
+        self.actor = actor
+        self.audit = AuditService(db, tenant_id, request_id=request_id, actor=actor, source=source)
+
+    # --- create ----------------------------------------------------------------
+
+    def create_mapping(
+        self,
+        control_id: UUID,
+        payload: ComplianceControlRequirementMappingCreate,
+    ) -> ComplianceControlRequirementMapping:
+        control = self._control_entity(control_id)
+        if control.status == ComplianceControlStatus.RETIRED.value:
+            raise InvalidComplianceControlStatusError(
+                f"control '{control_id}' is retired and cannot be mapped"
+            )
+        requirement = self._requirement_entity(payload.requirement_id)
+        if requirement.status == ComplianceRequirementStatus.RETIRED.value:
+            raise InvalidComplianceRequirementStatusError(
+                f"requirement '{payload.requirement_id}' is retired and cannot be mapped"
+            )
+        if (
+            repository.find_control_requirement_mapping(
+                self.db, self.tenant_id, control_id, payload.requirement_id
+            )
+            is not None
+        ):
+            raise DuplicateComplianceControlRequirementMappingError(
+                f"control '{control_id}' is already mapped to requirement "
+                f"'{payload.requirement_id}'"
+            )
+
+        mapping = repository.create_control_requirement_mapping(
+            self.db,
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            control_id=control_id,
+            requirement_id=payload.requirement_id,
+            mapping_type=payload.mapping_type.value,
+            coverage=payload.coverage.value,
+            rationale=payload.rationale,
+            created_by=self.actor,
+        )
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_CONTROL_REQUIREMENT_MAPPED,
+            resource_type="compliance_control_requirement_mapping",
+            resource_id=str(mapping.id),
+            after_state=control_requirement_mapping_audit_state(mapping),
+            metadata=self._mapping_metadata(mapping),
+        )
+        repository.commit_control_requirement_mapping(self.db)
+        self._log_mapping("compliance control requirement mapped", mapping, ["created"])
+        return mapping
+
+    # --- read ------------------------------------------------------------------
+
+    def get_mapping(self, mapping_id: UUID) -> ComplianceControlRequirementMapping:
+        return self._mapping_entity(mapping_id)
+
+    def list_control_mappings(
+        self,
+        control_id: UUID,
+        filters: ComplianceControlRequirementMappingFilter,
+    ) -> tuple[list, int]:
+        # The control is the choke point: an unknown or foreign control
+        # is the same 404 before any page is built.
+        self._control_entity(control_id)
+        return repository.list_control_mappings(
+            self.db, self.tenant_id, control_id, filters
+        )
+
+    def list_requirement_mappings(
+        self,
+        requirement_id: UUID,
+        filters: ComplianceRequirementControlFilter,
+    ) -> tuple[list, int]:
+        self._requirement_entity(requirement_id)
+        return repository.list_requirement_mappings(
+            self.db, self.tenant_id, requirement_id, filters
+        )
+
+    # --- update ----------------------------------------------------------------
+
+    def update_mapping(
+        self,
+        mapping_id: UUID,
+        payload: ComplianceControlRequirementMappingUpdate,
+    ) -> ComplianceControlRequirementMapping:
+        mapping = self._mapping_entity(mapping_id)
+
+        before_state = control_requirement_mapping_audit_state(mapping)
+        changed: list[str] = []
+        if payload.mapping_type is not None and payload.mapping_type.value != mapping.mapping_type:
+            mapping.mapping_type = payload.mapping_type.value
+            changed.append("mapping_type")
+        if payload.coverage is not None and payload.coverage.value != mapping.coverage:
+            mapping.coverage = payload.coverage.value
+            changed.append("coverage")
+        # Ruling 9: the rationale is nullable, so an explicit null clears
+        # it while an omitted key leaves the stored value alone.
+        if "rationale" in payload.model_fields_set and payload.rationale != mapping.rationale:
+            mapping.rationale = payload.rationale
+            changed.append("rationale")
+
+        if changed:
+            self.audit.record_event(
+                event_type=AuditEventType.COMPLIANCE_CONTROL_REQUIREMENT_MAPPING_UPDATED,
+                resource_type="compliance_control_requirement_mapping",
+                resource_id=str(mapping.id),
+                before_state=before_state,
+                after_state=control_requirement_mapping_audit_state(mapping),
+                changed_fields=sorted(changed),
+                metadata=self._mapping_metadata(mapping),
+            )
+        # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
+        repository.commit_control_requirement_mapping(self.db)
+        self._log_mapping(
+            "compliance control requirement mapping updated", mapping, changed
+        )
+        return mapping
+
+    # --- delete ----------------------------------------------------------------
+
+    def delete_mapping(self, mapping_id: UUID) -> None:
+        mapping = self._mapping_entity(mapping_id)
+
+        # Capture the projection and stage the event before the row
+        # disappears, so both ride the same transaction (spec §45).
+        before_state = control_requirement_mapping_audit_state(mapping)
+        metadata = self._mapping_metadata(mapping)
+        control_id = mapping.control_id
+        requirement_id = mapping.requirement_id
+        mapping_type = mapping.mapping_type
+        coverage = mapping.coverage
+        self.audit.record_event(
+            event_type=AuditEventType.COMPLIANCE_CONTROL_REQUIREMENT_UNMAPPED,
+            resource_type="compliance_control_requirement_mapping",
+            resource_id=str(mapping_id),
+            before_state=before_state,
+            metadata=metadata,
+        )
+        repository.delete_control_requirement_mapping(self.db, mapping)
+        repository.commit_control_requirement_mapping(self.db)
+        self._log_mapping_values(
+            "compliance control requirement unmapped",
+            mapping_id=mapping_id,
+            control_id=control_id,
+            requirement_id=requirement_id,
+            mapping_type=mapping_type,
+            coverage=coverage,
+            changed=["deleted"],
+        )
+
+    # --- helpers ---------------------------------------------------------------
+
+    def _mapping_entity(self, mapping_id: UUID) -> ComplianceControlRequirementMapping:
+        mapping = repository.get_control_requirement_mapping(
+            self.db, self.tenant_id, mapping_id
+        )
+        if mapping is None:
+            raise ComplianceControlRequirementMappingNotFoundError(
+                f"control requirement mapping '{mapping_id}' not found"
+            )
+        return mapping
+
+    def _control_entity(self, control_id: UUID) -> ComplianceControl:
+        control = repository.get_control(self.db, self.tenant_id, control_id)
+        if control is None:
+            raise ComplianceControlNotFoundError(f"control '{control_id}' not found")
+        return control
+
+    def _requirement_entity(self, requirement_id: UUID) -> ComplianceRequirement:
+        requirement = repository.get_requirement(
+            self.db, self.tenant_id, requirement_id
+        )
+        if requirement is None:
+            raise ComplianceRequirementNotFoundError(
+                f"requirement '{requirement_id}' not found"
+            )
+        return requirement
+
+    @staticmethod
+    def _mapping_metadata(mapping: ComplianceControlRequirementMapping) -> dict:
+        # Spec §40: every mapping event carries enough to reconstruct
+        # the pair and its classification.
+        return {
+            "control_id": str(mapping.control_id),
+            "requirement_id": str(mapping.requirement_id),
+            "mapping_type": mapping.mapping_type,
+            "coverage": mapping.coverage,
+        }
+
+    def _log_mapping(
+        self,
+        message: str,
+        mapping: ComplianceControlRequirementMapping,
+        changed: Sequence[str],
+    ) -> None:
+        self._log_mapping_values(
+            message,
+            mapping_id=mapping.id,
+            control_id=mapping.control_id,
+            requirement_id=mapping.requirement_id,
+            mapping_type=mapping.mapping_type,
+            coverage=mapping.coverage,
+            changed=changed,
+        )
+
+    def _log_mapping_values(
+        self,
+        message: str,
+        *,
+        mapping_id: UUID,
+        control_id: UUID,
+        requirement_id: UUID,
+        mapping_type: str,
+        coverage: str,
+        changed: Sequence[str],
+    ) -> None:
+        logger.info(
+            message,
+            extra={
+                "compliance_control_requirement_mapping_id": str(mapping_id),
+                "tenant_id": str(self.tenant_id),
+                "control_id": str(control_id),
+                "requirement_id": str(requirement_id),
+                "mapping_type": mapping_type,
+                "coverage": coverage,
                 "changed_fields": changed,
                 "request_id": self.request_id,
             },
