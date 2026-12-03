@@ -77,23 +77,23 @@
 - Consumes: repo conventions (documented in this plan's Rulings; inspected from `compliance/`, `risk_treatment/`, `risk/`, `audit/`, `app/main.py`, `tests/conftest.py`, `alembic/versions/0019_compliance_frameworks.py`).
 - Produces: committed spec + plan; verified baseline; initialized ledger.
 
-- [ ] **Step 1: Verify workspace state**
+- [x] **Step 1: Verify workspace state**
 
 Run `git status`, `git branch --show-current`. Expected: clean tree on `main` at `9447113`. Create and switch to `feature/rf06-control-management` from `main` HEAD.
 
-- [ ] **Step 2: Install dependencies**
+- [x] **Step 2: Install dependencies**
 
 Run `uv sync` (with `UV_LINK_MODE=copy`) from `backend/`. Expected: exits 0.
 
-- [ ] **Step 3: Run the baseline suite**
+- [x] **Step 3: Run the baseline suite**
 
 Run `uv run pytest -q` from `backend/`. Expected: all existing tests pass (PostgreSQL reachable on localhost:5433; start `docker compose up -d` if it is not). If failures pre-exist, stop and report.
 
-- [ ] **Step 4: Commit spec + plan**
+- [x] **Step 4: Commit spec + plan**
 
 Commit both files as `docs(compliance): RF-06 control management spec and plan`. Expected: clean `git status` except future work.
 
-- [ ] **Step 5: Initialize ledger**
+- [x] **Step 5: Initialize ledger**
 
 Run `sdd-workspace` for this plan (via Git Bash — `C:\Program Files\Git\bin\bash.exe`); create `progress.md` with first line `# SDD ledger — plan: docs/superpowers/plans/2026-12-02-rf06-control-management.md`; write the pre-flight shared-interface rows (Task 2 enums/errors/models/audit-events → Tasks 3–8; Task 3 schemas → Tasks 4–8; Task 4 category service → Tasks 5, 8; Task 5 control service → Tasks 6, 7, 8; Task 6 mapping service → Tasks 7, 8; Task 7 coverage → Task 8; Task 8 bumps the OpenAPI count once → Task 9 must not; no seed task — spec silent, conftest untouched) and the baseline test count.
 
@@ -129,7 +129,7 @@ Run `sdd-workspace` for this plan (via Git Bash — `C:\Program Files\Git\bin\ba
   - Migration revision `"0020"`, `down_revision="0019"`, file `0020_control_management.py`, docstring header `"""control management and requirement mapping (RF-06)"""`, explicit `op.create_table` style matching `0019` (tables in parent→child order: categories, controls, mappings; `server_default=sa.text("now()")` timestamps, `server_default=sa.text("'draft'")` etc.; reversible downgrade drops indexes then tables, children first).
   - conftest TRUNCATE list includes the three new tables (front of the list, before `compliance_requirements`).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `backend/tests/unit/test_compliance_control_models.py`:
 - `test_control_enums` — `ComplianceControlType` == `{preventive, detective, corrective}`; `ComplianceControlImplementationType` == `{manual, automated, hybrid}`; `ComplianceControlStatus` == `{draft, active, inactive, retired}`; `ComplianceControlFrequency` == `{continuous, daily, weekly, monthly, quarterly, annually, ad_hoc}`; `ComplianceControlMappingType` == `{primary, supporting}`; `ComplianceControlMappingCoverage` == `{full, partial}`; every stored value is lowercase.
@@ -140,19 +140,19 @@ Run `sdd-workspace` for this plan (via Git Bash — `C:\Program Files\Git\bin\ba
 
 Extend `backend/tests/integration/test_migration.py` with `test_compliance_control_tables_exist` — reflects all three tables via `sa.inspect`, asserting columns (`objective`, `scope_description`, `category_id`, `owner`, `rationale`), FKs (controls→categories, mappings→controls, mappings→requirements), and the unique constraints `uq_compliance_control_categories_tenant_code`, `uq_compliance_controls_tenant_code`, `uq_compliance_control_requirement_mappings_tenant_ctrl_req`.
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/unit/test_compliance_control_models.py tests/integration/test_migration.py -q`. Expected: FAIL/ERROR — `ImportError`/`AttributeError` (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Append the six enums + `CONTROL_TRANSITIONS` to `enums.py`, the nine errors to `errors.py`, the three models to `models.py`; append the 11 audit members to `app/modules/audit/enums.py`; write migration `0020_control_management.py`; add the three tables to the conftest TRUNCATE list.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run `uv run pytest tests/unit/test_compliance_control_models.py tests/integration/test_migration.py -q`. Expected: PASS. Then run the full suite `uv run pytest -q` — expected all green (conftest rebuilds the test DB from migrations each session).
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 `uv run ruff check .` clean; `uv run ruff format` on touched files. Commit: `feat(compliance): control domain enums, errors, models, audit events and migration 0020 (RF-06)`.
 
@@ -188,7 +188,7 @@ Run `uv run pytest tests/unit/test_compliance_control_models.py tests/integratio
   - `ComplianceRequirementCoverageFilter`: `page`, `page_size`, `framework_id: UUID | None`, `framework_version_id: UUID | None`, `coverage` optional (`unmapped|partial|full` — plain `str`, validated against the three values or 400 `COMPLIANCE_QUERY_INVALID` at the route), `sort_by` whitelist `code|created_at` default `code`, `sort_order` default `asc`.
   - Additive response fields (Ruling 16): `ComplianceRequirementResponse` gains `mapped_control_count: int = 0`, `primary_control_count: int = 0`, `supporting_control_count: int = 0`, `full_coverage_count: int = 0`, `partial_coverage_count: int = 0`, `coverage: str = "unmapped"`; `ComplianceFrameworkResponse` gains `mapped_requirement_count: int = 0`, `unmapped_requirement_count: int = 0` (detail only — populated by the route); `ComplianceOverviewResponse` gains `total_controls: int = 0`, `active_controls: int = 0`, `mapped_requirements: int = 0`, `unmapped_requirements: int = 0`, `partially_covered_requirements: int = 0`, `controls_without_mappings: int = 0` (Ruling 15).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/unit/test_compliance_control_schemas.py`:
 - `test_control_create_requires_code_name_objective` (each missing/blank/whitespace → `ValidationError`).
@@ -209,19 +209,19 @@ Run `uv run pytest tests/unit/test_compliance_control_models.py tests/integratio
 - `test_response_requires_timezone_aware_timestamps` (naive `created_at` on `ComplianceControlResponse` → `ValidationError`).
 - `test_coverage_and_overview_defaults_to_zeroes` (`ComplianceRequirementCoverageItem` defaults; extended overview fields default 0; requirement response `coverage` defaults `"unmapped"`).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/unit/test_compliance_control_schemas.py -q`. Expected: ERROR — `ImportError` (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Append the RF-06 schemas + additive fields to `schemas.py` per Interfaces (validators reuse the RF-05 helpers; tz-aware timestamp validators mirror the existing responses).
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run `uv run pytest tests/unit/test_compliance_control_schemas.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control, category and mapping schemas (RF-06)`.
 
@@ -246,7 +246,7 @@ ruff clean. Commit: `feat(compliance): control, category and mapping schemas (RF
     - `delete_category(category_id) -> None` — tenant 404; `count_category_controls > 0` → `ComplianceControlCategoryNotEmptyError` 409 (message names the blocker — Ruling 10); audit `compliance.control_category_deleted` with `before_state=control_category_audit_state(...)` staged **before** the delete; delete + single commit (stray IntegrityError → `ComplianceError` 400).
     - `control_category_audit_state(category) -> dict` module helper (code, name, description).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_control_category_service.py` (fixtures: `db`; helper `_svc(db, tenant_id=None)` → `ComplianceControlService(db, tenant_id or settings.default_tenant_id)`; helper `_payload(**overrides)` → `ComplianceControlCategoryCreate(code="AI-GOV", name="AI Governance", description="AI governance controls", **overrides)`; `other_tenant = uuid4()`):
 - `test_create_category_persists_with_audit` (code normalized uppercase, audit `compliance.control_category_created`, `resource_type` `compliance_control_category`, `created_at`/`updated_at` tz-aware, `created_by` absent from state).
@@ -260,19 +260,19 @@ ruff clean. Commit: `feat(compliance): control, category and mapping schemas (RF
 - `test_delete_category_with_controls_409` (direct `db.add(ComplianceControl(...category_id=...))` + flush (models exist from Task 2) → `ComplianceControlCategoryNotEmptyError`, row still present, no delete event).
 - `test_category_mutations_cross_tenant_404` (get/update/delete tenant B's category from tenant A → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_control_category_service.py -q`. Expected: ERROR — `ImportError: cannot import name 'ComplianceControlService'`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Category repository block + `ComplianceControlService` (constructor, category methods, `control_category_audit_state`) per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control category service with guarded deletion (RF-06)`.
 
@@ -297,7 +297,7 @@ ruff clean. Commit: `feat(compliance): control category service with guarded del
     - `activate_control(control_id)` / `deactivate_control(control_id)` / `retire_control(control_id)` — shared `_transition(control_id, target, event_type, verb)` core (RF-05 shape): tenant 404; `target not in CONTROL_TRANSITIONS[control.status]` → `InvalidComplianceControlStatusError` 409 (so `draft→activate` and `inactive→activate` succeed, `retired→anything` 409 — Ruling 6); sets status; audit `compliance.control_activated` / `compliance.control_deactivated` / `compliance.control_retired` with `changed_fields=["status"]`; single commit.
     - `control_audit_state(control) -> dict` module helper (code, name, objective, description, control_type, implementation_type, status, owner, frequency, scope_description, category_id).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_control_service.py` (fixtures: `db`; `_svc(db, tenant=None)`; `_payload(**overrides)` → `ComplianceControlCreate(code="AI-CTRL-001", name="AI Governance Policy Control", objective="Ensure AI systems operate under an approved governance policy.", **overrides)`; a seeded category; `other_tenant = uuid4()` with its own category/control):
 - `test_create_control_persists_draft_with_audit` (status `draft`, code stored uppercase, objective verbatim, `frequency` `None`, `control_type` `preventive`, `created_by` None; audit `compliance.control_created` with `metadata.category_id`; tz-aware timestamps).
@@ -317,19 +317,19 @@ ruff clean. Commit: `feat(compliance): control category service with guarded del
 - `test_retired_control_stays_queryable` (after retire: `get_control` returns the row with status `retired`; `list_controls(status=retired)` contains it — spec §43).
 - `test_control_mutations_cross_tenant_404` (get/update/activate/deactivate/retire tenant B's control from tenant A → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_control_service.py -q`. Expected: FAIL/ERROR — `create_control` missing (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Control repository block + `ComplianceControlService` control methods + `control_audit_state` per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Category regression: `uv run pytest tests/integration/test_compliance_control_category_service.py -q` → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control service with lifecycle, filters and audit (RF-06)`.
 
@@ -355,7 +355,7 @@ ruff clean. Commit: `feat(compliance): control service with lifecycle, filters a
     - `delete_mapping(mapping_id) -> None` — tenant 404; audit `compliance.control_requirement_unmapped` with `before_state=control_requirement_mapping_audit_state(...)` staged **before** the delete (spec §45); delete + single commit (stray IntegrityError → `ComplianceError` 400).
     - `control_requirement_mapping_audit_state(mapping) -> dict` module helper (control_id, requirement_id, mapping_type, coverage, rationale).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_control_mapping_service.py` (fixtures: `db`; framework + active version + requirement R1 (draft) + requirement R2 via RF-05 services; controls C1 (`draft`) and C2 via `ComplianceControlService`; `_svc(db, tenant=None)` → `ComplianceControlMappingService`; `other_tenant` control + requirement; helper `_payload(requirement_id, **kw)`):
 - `test_create_mapping_persists_with_audit` (PRIMARY + FULL; audit `compliance.control_requirement_mapped`, `resource_type` `compliance_control_requirement_mapping`, `metadata` exactly `{control_id, requirement_id, mapping_type: "primary", coverage: "full"}`; `created_by` None; tz-aware timestamps).
@@ -376,19 +376,19 @@ ruff clean. Commit: `feat(compliance): control service with lifecycle, filters a
 - `test_delete_mapping_emits_unmapped_audit_and_removes` (row gone; audit `compliance.control_requirement_unmapped` exists with `before_state` carrying `mapping_type`/`coverage` and metadata `control_id`/`requirement_id` — staged before removal, spec §45; second delete → 404).
 - `test_mapping_mutations_cross_tenant_404` (get/update/delete tenant B's mapping → 404).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_control_mapping_service.py -q`. Expected: ERROR — `ImportError: cannot import name 'ComplianceControlMappingService'`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Mapping repository block + `ComplianceControlMappingService` per Interfaces.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Control + category regressions → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control requirement mapping service with audit (RF-06)`.
 
@@ -415,7 +415,7 @@ ruff clean. Commit: `feat(compliance): control requirement mapping service with 
   - `ComplianceControlMappingService.requirement_coverage(requirement_id) -> dict` — requirement 404, then counts + `coverage` rollup (§25): `{"mapped_control_count", "primary_control_count", "supporting_control_count", "full_coverage_count", "partial_coverage_count", "coverage"}`.
   - `ComplianceControlMappingService.get_coverage_metrics() -> dict[str, int]` — returns `coverage_metrics(...)` for the overview route merge.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/integration/test_compliance_control_coverage_service.py` (fixtures: `db`; framework F1 with active version V1 containing requirements R1..R5 and a retired version V2 containing R6; controls C1–C4 created in `draft` with statuses promoted per test (the metrics test pins its own: C1 active+mapped, C2 draft+mapped, C3 retired+unmapped, C4 active+unmapped); mapping helper via `ComplianceControlMappingService`; `other_tenant` state that mirrors tenant A's exactly; `_svc` helpers for both services):
 - `test_requirement_coverage_zero_controls` (R1 unmapped → all counts 0, `coverage == "unmapped"`).
@@ -431,19 +431,19 @@ ruff clean. Commit: `feat(compliance): control requirement mapping service with 
 - `test_coverage_view_rows_rollup_and_filters` (rows for R1..R5 with labels `requirement_code`, `framework_code`, `framework_name`, `framework_version`, counts and rollup; `coverage=unmapped` → exactly R4, R5; `coverage=partial` → the partial one; `coverage=full` → the full ones; `framework_id=F1` scoped; explicit `framework_version_id=V2` returns R6 (retired version visible only when asked — Ruling 14); default order `code asc`; `page_size=2` → `total_pages` correct with the `coverage` filter applied (count matches filtered set); unknown sort → 400; other tenant's requirements absent).
 - `test_requirement_coverage_unknown_and_cross_tenant_404` (both services: random UUID and tenant B's ids → identical 404s).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/integration/test_compliance_control_coverage_service.py -q`. Expected: FAIL/ERROR — `rollup_requirement_coverage` / `control_coverage` / `requirement_coverage` / `get_coverage_metrics` missing (feature missing, not typo).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Coverage repository functions + service methods + pure rollup helper per Interfaces (the grouped derivation with the rollup CASE is the one algorithm the tests do not determine — everything else follows RF-05's GROUP BY helpers).
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 Run the file → PASS. Mapping + control + category regressions → PASS. Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control coverage queries and overview metrics (RF-06)`.
 
@@ -479,7 +479,7 @@ ruff clean. Commit: `feat(compliance): control coverage queries and overview met
   - Errors use the existing envelope: 404 `COMPLIANCE_CONTROL_NOT_FOUND` / `COMPLIANCE_CONTROL_CATEGORY_NOT_FOUND` / `COMPLIANCE_CONTROL_REQUIREMENT_MAPPING_NOT_FOUND` / RF-05's `COMPLIANCE_REQUIREMENT_NOT_FOUND`; 409 `COMPLIANCE_CONTROL_DUPLICATE` / `COMPLIANCE_CONTROL_STATUS_INVALID` / `COMPLIANCE_CONTROL_CATEGORY_DUPLICATE` / `COMPLIANCE_CONTROL_CATEGORY_NOT_EMPTY` / `COMPLIANCE_CONTROL_REQUIREMENT_MAPPING_DUPLICATE` / RF-05's `COMPLIANCE_REQUIREMENT_STATUS_INVALID`; 400 `COMPLIANCE_ERROR` / `COMPLIANCE_QUERY_INVALID` / `COMPLIANCE_CONTROL_CATEGORY_INVALID`; 422 `VALIDATION_ERROR` for malformed bodies, blank codes, bogus enums, `status` in PATCH payloads.
   - OpenAPI operation count: 139 + 19 = **158** (verify the delta at runtime; adjust the asserted number to the real count if it drifted, and record the ruling).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `tests/api/test_compliance_controls_api.py` (fixtures: `client`, `db`; helpers: create category/control/mapping via API):
 - Controls: `test_create_control_returns_201_draft` (code normalized, status `draft`, counts 0); `test_create_control_duplicate_409_envelope` (`COMPLIANCE_CONTROL_DUPLICATE`); `test_create_control_validation_422` (missing `objective`; bogus `control_type`; extra field `status`); `test_create_control_unknown_category_400_envelope`; `test_get_control_detail_includes_summary_and_category` (mapped control → `mapped_requirements` 1, `primary_mappings` 1, `frameworks_covered` 1, `category_code` populated); `test_control_list_filters` (`category_id`/`status`/`control_type`/`implementation_type`/`owner`/`frequency`/`search`/`framework_id`; unknown query param → 400 `COMPLIANCE_QUERY_INVALID`; unknown sort → 400; `page_size` respected); `test_patch_control_updates_name_and_owner` + `test_patch_control_rejects_status_422`; `test_control_activate_deactivate_retire_flow` (activate → `active`; deactivate → `inactive`; activate → `active`; retire → `retired`; `retired→activate` → 409 `COMPLIANCE_CONTROL_STATUS_INVALID`); `test_control_404_envelope` (unknown UUID; cross-tenant control via direct service call → identical 404).
@@ -491,19 +491,19 @@ ruff clean. Commit: `feat(compliance): control coverage queries and overview met
 
 Also update `tests/api/test_models_api.py::test_openapi_contract`: add the 11 path keys to the membership set (with an `# RF-06 control management…` comment mirroring the RF-05 block) and bump `== 139` to the verified new total (expected **158**).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run `uv run pytest tests/api/test_compliance_controls_api.py tests/api/test_models_api.py::test_openapi_contract -q`. Expected: FAIL with 404 NOT_FOUND (routes missing) and contract count mismatch.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `routes.py` additions: three routers + query-key sets + `_control_service`/`_mapping_service` factories + `_build_*` helpers + response builders (`_control_response(control, db, detail=False)` attaching category labels + counts; `_mapping_response(mapping, db)` attaching direction-neutral labels; `_coverage_row(...)`; requirement/framework additive-field builders reusing Task 7 functions) + the two new endpoints on existing routers + overview merge; register the three routers in `create_app()`.
 
-- [ ] **Step 4: Run and watch them pass**
+- [x] **Step 4: Run and watch them pass**
 
 `uv run pytest tests/api/test_compliance_controls_api.py tests/api/test_models_api.py tests/api/test_compliance_api.py -q` → PASS (RF-05 API tests must stay green — additive fields only). Full suite → green.
 
-- [ ] **Step 5: Lint + commit**
+- [x] **Step 5: Lint + commit**
 
 ruff clean. Commit: `feat(compliance): control, category, mapping and coverage REST APIs (RF-06)`.
 
@@ -520,7 +520,7 @@ ruff clean. Commit: `feat(compliance): control, category, mapping and coverage R
 - Consumes: everything from Tasks 2–8.
 - Produces: green end-to-end proof; documented endpoints; pushed branch + PR.
 
-- [ ] **Step 1: Write the failing/verifying end-to-end test**
+- [x] **Step 1: Write the failing/verifying end-to-end test**
 
 `tests/e2e/test_compliance_control_acceptance.py`:
 - `test_full_control_management_journey` (spec §49 / §51 DoD):
@@ -541,22 +541,22 @@ ruff clean. Commit: `feat(compliance): control, category, mapping and coverage R
 - `test_retired_control_preserves_history` (spec §43): map control → retire control → mapping still returned from both directions with `control_status == "retired"`; requirement coverage still counts it; control still `GET`-able with status `retired`; creating a *new* mapping to the retired control → 409 (DoD 25, Ruling 11).
 - `test_unmapped_requirement_never_means_non_compliant` (spec §26): a requirement with zero mappings reports `coverage == "unmapped"` and appears in `coverage=unmapped`, while overview `unmapped_requirements` increments — asserted as structural counts only, no "compliant"/"score" key anywhere in the overview or coverage payloads (DoD 18–19, §25/§37).
 
-- [ ] **Step 2: Run it**
+- [x] **Step 2: Run it**
 
 `uv run pytest tests/e2e/test_compliance_control_acceptance.py -q` → PASS. If RED: debug with systematic-debugging before proceeding.
 
-- [ ] **Step 3: Full acceptance sweep**
+- [x] **Step 3: Full acceptance sweep**
 
 - `uv run pytest -q` → entire suite green (no RF-01–RF-05 / Asset Discovery regression).
 - `uv run ruff check .` → clean; `uv run ruff format --check .` on touched files.
 - `uv run alembic upgrade head && uv run alembic downgrade -1 && uv run alembic upgrade head` → migration `0020` reversible (or assert via the Task 2 migration test if no dev DB).
 - Verify OpenAPI: all 11 RF-06 paths appear in `app.openapi()` paths and the operation count is 158.
 
-- [ ] **Step 4: Update README**
+- [x] **Step 4: Update README**
 
 Add RF-06 endpoints to the README endpoint list (`/api/v1/compliance/controls` + `/{id}`/`activate`/`deactivate`/`retire`/`requirements`, `/api/v1/compliance/control-categories` + `/{id}`, `/api/v1/compliance/control-mappings/{id}`, `/api/v1/compliance/requirements/{id}/controls`, `/api/v1/compliance/requirement-coverage`), a one-line RF-06 mention (control library + requirement mapping + coverage metrics with audit trail), and tick `[x] RF-06 Control Management & Requirement Mapping` in the status checklist.
 
-- [ ] **Step 5: Commit, push, open PR**
+- [x] **Step 5: Commit, push, open PR**
 
 Commit `feat(compliance): implement control management and requirement mapping` (spec §56's exact boundary — no RF-07 work). Check off tasks in this plan file (`docs: check off RF-06 plan tasks`). Push `feature/rf06-control-management` to `origin`. Open a PR against `main` with a summary of RF-06 scope + rulings. Expected: PR created; local suite green.
 
