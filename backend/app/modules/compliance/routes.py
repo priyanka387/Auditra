@@ -419,8 +419,9 @@ def _control_response(
 
     List routes pass the page's pre-fetched ``category`` and
     ``mapped_requirements`` (one query each per page); ``detail=True``
-    resolves the four §27 counters inline; write responses without
-    ``db`` carry neither (RF-05 pattern).
+    resolves the four §27 counters inline (reads and write responses —
+    PATCH/lifecycle echo the real counts); create stays light without
+    ``db`` (a new control has no mappings to count, RF-05 pattern).
     """
     response = ComplianceControlResponse.model_validate(control, from_attributes=True)
     update: dict = {}
@@ -1037,7 +1038,7 @@ def update_control(
     db: Annotated[Session, Depends(get_db)],
 ) -> ComplianceControlResponse:
     return _control_response(
-        _control_service(request, db).update_control(control_id, payload), db
+        _control_service(request, db).update_control(control_id, payload), db, detail=True
     )
 
 
@@ -1048,7 +1049,7 @@ def activate_control(
     db: Annotated[Session, Depends(get_db)],
 ) -> ComplianceControlResponse:
     return _control_response(
-        _control_service(request, db).activate_control(control_id), db
+        _control_service(request, db).activate_control(control_id), db, detail=True
     )
 
 
@@ -1061,7 +1062,7 @@ def deactivate_control(
     db: Annotated[Session, Depends(get_db)],
 ) -> ComplianceControlResponse:
     return _control_response(
-        _control_service(request, db).deactivate_control(control_id), db
+        _control_service(request, db).deactivate_control(control_id), db, detail=True
     )
 
 
@@ -1072,7 +1073,7 @@ def retire_control(
     db: Annotated[Session, Depends(get_db)],
 ) -> ComplianceControlResponse:
     return _control_response(
-        _control_service(request, db).retire_control(control_id), db
+        _control_service(request, db).retire_control(control_id), db, detail=True
     )
 
 

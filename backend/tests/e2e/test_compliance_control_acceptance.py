@@ -215,6 +215,8 @@ def test_full_control_management_journey(client):
     ]
     assert updates, "the owner change must be audited"
     assert updates[-1]["changed_fields"] == ["owner"]
+    # the update event points at the control's category, like the create event
+    assert updates[-1]["metadata"] == {"category_id": category["id"]}
 
     # 4. the requirement perspective (DoD 21, §33): the mapped control with
     #    its labels, and the §25 coverage fields rolled up
@@ -325,8 +327,15 @@ def test_full_control_management_journey(client):
     assert mapping_updates, "the mapping update must be audited"
     assert mapping_updates[-1]["changed_fields"] == ["coverage", "mapping_type", "rationale"]
 
-    # 9. lifecycle (DoD 8): strict transitions; retired is terminal
-    assert _activate(client, f"{CONTROLS}/{control['id']}/activate")["status"] == "active"
+    # 9. lifecycle (DoD 8): strict transitions; retired is terminal —
+    #    and each write echoes the live §27 counters (both mappings)
+    activated = _activate(client, f"{CONTROLS}/{control['id']}/activate")
+    assert activated["status"] == "active"
+    assert activated["mapped_requirements"] == 2
+    # step 8 demoted A.5.1 to supporting, so CC1.1 is the only primary
+    assert activated["primary_mappings"] == 1
+    assert activated["supporting_mappings"] == 1
+    assert activated["frameworks_covered"] == 2
     assert _activate(client, f"{CONTROLS}/{control['id']}/deactivate")["status"] == "inactive"
     assert _activate(client, f"{CONTROLS}/{control['id']}/activate")["status"] == "active"
     assert _activate(client, f"{CONTROLS}/{second_control['id']}/activate")["status"] == "active"

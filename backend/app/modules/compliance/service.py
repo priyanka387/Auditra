@@ -1412,6 +1412,13 @@ class ComplianceControlService:
                 before_state=before_state,
                 after_state=control_audit_state(control),
                 changed_fields=sorted(changed),
+                # Same category pointer the create event carries, so a
+                # moved control stays traceable on both ends (Ruling 18).
+                metadata={
+                    "category_id": (
+                        str(control.category_id) if control.category_id is not None else None
+                    )
+                },
             )
         # A no-op PATCH still commits (RF-04 behavior) but leaves no event.
         repository.commit_control(self.db)

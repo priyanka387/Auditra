@@ -1440,6 +1440,9 @@ def _requirement_coverage_derived(tenant_id: UUID, scope: list):
             ComplianceRequirement.code.label("requirement_code"),
             ComplianceRequirement.title.label("requirement_title"),
             ComplianceRequirement.status.label("requirement_status"),
+            # Ruling 17 whitelists created_at as a sort key, so the
+            # derived table has to carry it (the view sorts on labels).
+            ComplianceRequirement.created_at.label("created_at"),
             ComplianceFramework.id.label("framework_id"),
             ComplianceFramework.code.label("framework_code"),
             ComplianceFramework.name.label("framework_name"),
@@ -1471,6 +1474,7 @@ def _requirement_coverage_derived(tenant_id: UUID, scope: list):
             ComplianceRequirement.code,
             ComplianceRequirement.title,
             ComplianceRequirement.status,
+            ComplianceRequirement.created_at,
             ComplianceFramework.id,
             ComplianceFramework.code,
             ComplianceFramework.name,

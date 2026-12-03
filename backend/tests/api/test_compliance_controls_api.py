@@ -372,6 +372,8 @@ def test_control_list_filters(client):
 
 def test_patch_control_updates_name_and_owner(client):
     control = _control(client, owner="Old Owner")
+    _, _, requirement = _requirement_world(client, code="a-5-1", title="AI policy")
+    _mapping(client, control["id"], requirement["id"])
 
     response = client.patch(
         f"{CONTROLS_API}/{control['id']}",
@@ -384,6 +386,11 @@ def test_patch_control_updates_name_and_owner(client):
     assert body["code"] == control["code"]
     assert body["name"] == "Renamed control"
     assert body["owner"] == "New Owner"
+    # the write response echoes the live §27 counters, not zeros
+    assert body["mapped_requirements"] == 1
+    assert body["primary_mappings"] == 1
+    assert body["supporting_mappings"] == 0
+    assert body["frameworks_covered"] == 1
 
 
 def test_patch_control_rejects_status_422(client):
@@ -1073,6 +1080,16 @@ def test_requirement_coverage_endpoint(client):
     bad_sort = client.get(f"{API}/requirement-coverage", params={"sort_by": "title"})
     assert bad_sort.status_code == 400
     assert _error(bad_sort)["code"] == "COMPLIANCE_QUERY_INVALID"
+
+    # created_at is whitelisted (Ruling 17), so the derived table has to
+    # carry it: sorting by it must return the rows, not a 500
+    newest_first = page({"sort_by": "created_at", "sort_order": "desc"})
+    assert [row["requirement_code"] for row in newest_first["items"]] == [
+        "CC1.1",
+        "A-5-3",
+        "A-5-2",
+        "A-5-1",
+    ]
 
 
 # --- OpenAPI contract (Ruling 21) ---------------------------------------------
