@@ -8,6 +8,10 @@ record whether they apply to the organization (spec §8). Nothing here
 stores implementation or evidence status — that belongs to later
 compliance workflows. Every FK is RESTRICT so published history is never
 deleted from under its children.
+
+RF-06 adds controls (spec §10), their optional categories (spec §12) and
+the requirement mappings (spec §17) that record how a control satisfies
+a requirement.
 """
 
 from datetime import date, datetime
@@ -231,6 +235,163 @@ class ComplianceRequirement(Base):
         String(32), default="under_review", server_default=text("'under_review'")
     )
     applicability_reason: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(String(255))
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ComplianceControlCategory(Base):
+    """A tenant-level grouping for controls (spec §12).
+
+    Categories are structure, not authored content, so they carry no
+    ``created_by`` (spec §13). A category can only be deleted while it
+    is empty (spec §13, enforced by the service).
+    """
+
+    __tablename__ = "compliance_control_categories"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code", name="uq_compliance_control_categories_tenant_code"),
+        Index("ix_compliance_control_categories_tenant", "tenant_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column()
+
+    code: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ComplianceControl(Base):
+    """One control the organization operates (spec §10).
+
+    ``objective`` is the mandatory statement of what the control
+    achieves (spec §41); ``owner`` is a free-text name (Ruling 4), not a
+    user FK; ``scope_description`` is the free-text scope (the field is
+    deliberately not called ``scope``). ``status`` follows the
+    draft → active ⇄ inactive → retired machine (Ruling 6), and the
+    optional ``category_id`` links to a tenant category (RESTRICT).
+    """
+
+    __tablename__ = "compliance_controls"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code", name="uq_compliance_controls_tenant_code"),
+        CheckConstraint(
+            "control_type IN ('preventive', 'detective', 'corrective')",
+            name="ck_compliance_controls_type",
+        ),
+        CheckConstraint(
+            "implementation_type IN ('manual', 'automated', 'hybrid')",
+            name="ck_compliance_controls_implementation",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'inactive', 'retired')",
+            name="ck_compliance_controls_status",
+        ),
+        CheckConstraint(
+            "frequency IS NULL OR frequency IN "
+            "('continuous', 'daily', 'weekly', 'monthly', 'quarterly', 'annually', 'ad_hoc')",
+            name="ck_compliance_controls_frequency",
+        ),
+        Index("ix_compliance_controls_tenant", "tenant_id"),
+        Index("ix_compliance_controls_tenant_status", "tenant_id", "status"),
+        Index("ix_compliance_controls_tenant_type", "tenant_id", "control_type"),
+        Index("ix_compliance_controls_tenant_implementation", "tenant_id", "implementation_type"),
+        Index("ix_compliance_controls_tenant_owner", "tenant_id", "owner"),
+        Index("ix_compliance_controls_category", "category_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column()
+
+    code: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    objective: Mapped[str] = mapped_column(Text)
+    control_type: Mapped[str] = mapped_column(
+        String(32), default="preventive", server_default=text("'preventive'")
+    )
+    implementation_type: Mapped[str] = mapped_column(
+        String(32), default="manual", server_default=text("'manual'")
+    )
+    status: Mapped[str] = mapped_column(String(32), default="draft", server_default=text("'draft'"))
+    owner: Mapped[str | None] = mapped_column(String(255))
+    frequency: Mapped[str | None] = mapped_column(String(32))
+    scope_description: Mapped[str | None] = mapped_column(Text)
+    category_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("compliance_control_categories.id", ondelete="RESTRICT")
+    )
+    created_by: Mapped[str | None] = mapped_column(String(255))
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ComplianceControlRequirementMapping(Base):
+    """One control↔requirement link (spec §17).
+
+    ``mapping_type`` records whether the control primarily or only
+    partly satisfies the requirement (spec §15) and ``coverage`` how
+    much of the requirement this single mapping covers (spec §16).
+    A tenant maps a control to a requirement at most once (unique
+    triple).
+    """
+
+    __tablename__ = "compliance_control_requirement_mappings"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "control_id",
+            "requirement_id",
+            name="uq_compliance_control_requirement_mappings_tenant_ctrl_req",
+        ),
+        CheckConstraint(
+            "mapping_type IN ('primary', 'supporting')",
+            name="ck_compliance_control_requirement_mappings_mapping_type",
+        ),
+        CheckConstraint(
+            "coverage IN ('full', 'partial')",
+            name="ck_compliance_control_requirement_mappings_coverage",
+        ),
+        Index("ix_compliance_control_requirement_mappings_tenant", "tenant_id"),
+        Index("ix_compliance_control_requirement_mappings_control", "control_id"),
+        Index("ix_compliance_control_requirement_mappings_requirement", "requirement_id"),
+        Index(
+            "ix_compliance_control_requirement_mappings_tenant_mapping_type",
+            "tenant_id",
+            "mapping_type",
+        ),
+        Index(
+            "ix_compliance_control_requirement_mappings_tenant_coverage",
+            "tenant_id",
+            "coverage",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column()
+
+    control_id: Mapped[UUID] = mapped_column(
+        ForeignKey("compliance_controls.id", ondelete="RESTRICT")
+    )
+    requirement_id: Mapped[UUID] = mapped_column(
+        ForeignKey("compliance_requirements.id", ondelete="RESTRICT")
+    )
+    mapping_type: Mapped[str] = mapped_column(
+        String(32), default="primary", server_default=text("'primary'")
+    )
+    coverage: Mapped[str] = mapped_column(String(32), default="full", server_default=text("'full'"))
+    rationale: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[str | None] = mapped_column(String(255))
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

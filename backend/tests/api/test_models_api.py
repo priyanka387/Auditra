@@ -319,6 +319,20 @@ def test_openapi_contract(client):
         "/api/v1/compliance/requirements/{requirement_id}/retire",
         "/api/v1/compliance/requirements/{requirement_id}/applicability",
         "/api/v1/compliance/overview",
+        # RF-06 control management: controls/categories/mappings routers
+        # + requirement controls list + coverage view (19 new operations
+        # on 11 path keys)
+        "/api/v1/compliance/controls",
+        "/api/v1/compliance/controls/{control_id}",
+        "/api/v1/compliance/controls/{control_id}/activate",
+        "/api/v1/compliance/controls/{control_id}/deactivate",
+        "/api/v1/compliance/controls/{control_id}/retire",
+        "/api/v1/compliance/controls/{control_id}/requirements",
+        "/api/v1/compliance/control-categories",
+        "/api/v1/compliance/control-categories/{category_id}",
+        "/api/v1/compliance/control-mappings/{mapping_id}",
+        "/api/v1/compliance/requirements/{requirement_id}/controls",
+        "/api/v1/compliance/requirement-coverage",
     } <= set(paths)
     assert {"post", "get"} <= set(paths["/api/v1/models"])
     assert {"get", "patch", "delete"} <= set(paths["/api/v1/models/{model_id}"])
@@ -335,7 +349,7 @@ def test_openapi_contract(client):
     # treatment / action / residual endpoints (15 new operations) and the
     # RF-05 compliance framework / version / section / requirement /
     # overview endpoints (25 new operations)
-    assert sum(len(methods) for methods in paths.values()) == 139
+    assert sum(len(methods) for methods in paths.values()) == 158
 
     schemas = app.openapi()["components"]["schemas"]
     assert {"ModelVersionCreate", "ModelVersionResponse"} <= set(schemas)

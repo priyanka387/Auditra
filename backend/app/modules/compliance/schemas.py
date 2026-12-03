@@ -12,6 +12,12 @@ Deliberately absent from create payloads: framework ``status`` (always
 (assigned through their dedicated workflows, Ruling 8). A
 ``not_applicable`` requirement always carries a non-blank reason
 (spec §19).
+
+RF-06 (control management) follows the same conventions: control
+``status`` is absent from create/update payloads and moves only through
+its state machine (Rulings 6/8), ``owner`` is free text rather than a
+user id (Ruling 4), and update payloads use fields-set semantics so an
+explicit ``null`` clears a nullable field (Ruling 9).
 """
 
 from datetime import date, datetime
@@ -20,6 +26,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.modules.compliance.enums import (
+    ComplianceControlFrequency,
+    ComplianceControlImplementationType,
+    ComplianceControlMappingCoverage,
+    ComplianceControlMappingType,
+    ComplianceControlStatus,
+    ComplianceControlType,
     ComplianceFrameworkStatus,
     ComplianceFrameworkType,
     ComplianceFrameworkVersionStatus,
@@ -414,6 +426,9 @@ class ComplianceFrameworkResponse(BaseModel):
     under_review_count: int = 0
     not_applicable_count: int = 0
     retired_count: int = 0
+    # RF-06 (Ruling 16): control-mapping coverage — detail responses only
+    mapped_requirement_count: int = 0
+    unmapped_requirement_count: int = 0
     versions: list[ComplianceFrameworkVersionSummary] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
@@ -497,6 +512,13 @@ class ComplianceRequirementResponse(BaseModel):
     framework_version: str | None = None
     section_code: str | None = None
     section_name: str | None = None
+    # RF-06 (Ruling 16): how controls cover this requirement
+    mapped_control_count: int = 0
+    primary_control_count: int = 0
+    supporting_control_count: int = 0
+    full_coverage_count: int = 0
+    partial_coverage_count: int = 0
+    coverage: str = "unmapped"
     created_at: datetime
     updated_at: datetime
 
@@ -519,6 +541,13 @@ class ComplianceOverviewResponse(BaseModel):
     applicable_requirements: int = 0
     under_review_requirements: int = 0
     not_applicable_requirements: int = 0
+    # RF-06 (Ruling 15): control coverage rollup
+    total_controls: int = 0
+    active_controls: int = 0
+    mapped_requirements: int = 0
+    unmapped_requirements: int = 0
+    partially_covered_requirements: int = 0
+    controls_without_mappings: int = 0
 
 
 # --- list wrappers -----------------------------------------------------------
@@ -631,3 +660,458 @@ class ComplianceRequirementFilter(BaseModel):
     @classmethod
     def _lower_enums(cls, value: object) -> object:
         return _lower_enum(value)
+
+
+# --- RF-06 control management inputs ----------------------------------------
+
+
+class ComplianceControlCreate(BaseModel):
+    """Create a control (spec §10).
+
+    ``status`` is intentionally absent (always ``draft``, Ruling 8) and
+    ``owner`` is free text rather than a user id (Ruling 4). ``code`` is
+    the tenant-unique short identifier (spec §41).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=MAX_CODE)
+    name: str = Field(min_length=1, max_length=MAX_NAME)
+    objective: str = Field(min_length=1, max_length=MAX_DESCRIPTION)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+    control_type: ComplianceControlType = ComplianceControlType.PREVENTIVE
+    implementation_type: ComplianceControlImplementationType = (
+        ComplianceControlImplementationType.MANUAL
+    )
+    frequency: ComplianceControlFrequency | None = None
+    owner: str | None = Field(default=None, max_length=MAX_NAME)
+    scope_description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+    category_id: UUID | None = None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_control_code(cls, value: object) -> object:
+        return _normalize_code(value)
+
+    @field_validator("name", "objective", mode="before")
+    @classmethod
+    def _strip_required_text(cls, value: object) -> object:
+        return _strip_text(value)
+
+    @field_validator("description", "owner", "scope_description", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+    @field_validator("control_type", "implementation_type", "frequency", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+
+class ComplianceControlUpdate(BaseModel):
+    """Partial control update — ``status`` moves only through the state
+    machine (Ruling 6), and nullable fields are applied with fields-set
+    semantics so an explicit ``null`` clears them (Ruling 9)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=MAX_NAME)
+    code: str | None = Field(default=None, min_length=1, max_length=MAX_CODE)
+    objective: str | None = Field(default=None, min_length=1, max_length=MAX_DESCRIPTION)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+    control_type: ComplianceControlType | None = None
+    implementation_type: ComplianceControlImplementationType | None = None
+    frequency: ComplianceControlFrequency | None = None
+    owner: str | None = Field(default=None, max_length=MAX_NAME)
+    scope_description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+    category_id: UUID | None = None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_control_code(cls, value: object) -> object:
+        return _normalize_code(value)
+
+    @field_validator("name", "objective", mode="before")
+    @classmethod
+    def _strip_required_text(cls, value: object) -> object:
+        return _strip_text(value)
+
+    @field_validator("description", "owner", "scope_description", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+    @field_validator("control_type", "implementation_type", "frequency", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+
+class ComplianceControlCategoryCreate(BaseModel):
+    """Create a tenant control category (spec §12) — structure only, so
+    no ``created_by`` (spec §13)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=MAX_CODE)
+    name: str = Field(min_length=1, max_length=MAX_NAME)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_category_code(cls, value: object) -> object:
+        return _normalize_code(value)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, value: object) -> object:
+        return _strip_text(value)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+
+class ComplianceControlCategoryUpdate(BaseModel):
+    """Partial category update — ``control_count`` is derived, never an
+    input."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str | None = Field(default=None, min_length=1, max_length=MAX_CODE)
+    name: str | None = Field(default=None, min_length=1, max_length=MAX_NAME)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_category_code(cls, value: object) -> object:
+        return _normalize_code(value)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, value: object) -> object:
+        return _strip_text(value)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+
+class ComplianceControlRequirementMappingCreate(BaseModel):
+    """Map a control to a requirement (spec §30).
+
+    The direction pair (control↔requirement) is fixed by the route, so
+    only the classification is payload: omitted fields default to the
+    straightforward ``primary``/``full`` mapping.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    requirement_id: UUID
+    mapping_type: ComplianceControlMappingType = ComplianceControlMappingType.PRIMARY
+    coverage: ComplianceControlMappingCoverage = ComplianceControlMappingCoverage.FULL
+    rationale: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+
+    @field_validator("mapping_type", "coverage", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+
+class ComplianceControlRequirementMappingUpdate(BaseModel):
+    """Partial mapping update — the only updatable fields are the
+    classification and the rationale (spec §18); the mapped pair itself
+    is immutable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mapping_type: ComplianceControlMappingType | None = None
+    coverage: ComplianceControlMappingCoverage | None = None
+    rationale: str | None = Field(default=None, max_length=MAX_DESCRIPTION)
+
+    @field_validator("mapping_type", "coverage", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        return _strip_or_none(value)
+
+
+# --- RF-06 control management responses --------------------------------------
+
+
+class ComplianceControlResponse(BaseModel):
+    """A control with derived category labels and mapping counters.
+
+    ``category_code``/``category_name``/``mapped_requirements`` appear on
+    list and detail responses (§35); the detail-only counters
+    (``primary_mappings``/``supporting_mappings``/``frameworks_covered``,
+    §27) stay at their defaults on list rows.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    code: str
+    name: str
+    description: str | None = None
+    objective: str
+    control_type: ComplianceControlType
+    implementation_type: ComplianceControlImplementationType
+    status: ComplianceControlStatus
+    owner: str | None = None
+    frequency: ComplianceControlFrequency | None = None
+    scope_description: str | None = None
+    category_id: UUID | None = None
+    created_by: str | None = None
+    category_code: str | None = None
+    category_name: str | None = None
+    mapped_requirements: int = 0
+    primary_mappings: int = 0
+    supporting_mappings: int = 0
+    frameworks_covered: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return value
+
+
+class ComplianceControlCategoryResponse(BaseModel):
+    """A category with its derived control count (§44 UX)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    code: str
+    name: str
+    description: str | None = None
+    control_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return value
+
+
+class ComplianceControlRequirementMappingResponse(BaseModel):
+    """A control↔requirement mapping with direction-dependent labels.
+
+    Control-centric responses carry ``requirement_*``/``framework_*``
+    labels; requirement-centric responses carry ``control_*`` labels.
+    The route builder fills the relevant set (RF-05 label pattern); the
+    unused side stays ``None``.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    control_id: UUID
+    requirement_id: UUID
+    mapping_type: ComplianceControlMappingType
+    coverage: ComplianceControlMappingCoverage
+    rationale: str | None = None
+    created_by: str | None = None
+    # control-centric labels
+    requirement_code: str | None = None
+    requirement_title: str | None = None
+    requirement_status: str | None = None
+    framework_id: UUID | None = None
+    framework_code: str | None = None
+    framework_name: str | None = None
+    framework_version: str | None = None
+    # requirement-centric labels
+    control_code: str | None = None
+    control_name: str | None = None
+    control_type: str | None = None
+    control_status: str | None = None
+    control_owner: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return value
+
+
+class ComplianceRequirementCoverageItem(BaseModel):
+    """One requirement's control-coverage row (Ruling 12: ``coverage`` is
+    ``unmapped`` | ``partial`` | ``full``)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    requirement_id: UUID
+    requirement_code: str
+    requirement_title: str
+    requirement_status: str
+    framework_id: UUID
+    framework_code: str | None = None
+    framework_name: str | None = None
+    framework_version: str | None = None
+    mapped_controls: int = 0
+    primary_controls: int = 0
+    supporting_controls: int = 0
+    coverage: str = "unmapped"
+
+
+# --- RF-06 list wrappers ------------------------------------------------------
+
+
+class ComplianceControlListResponse(BaseModel):
+    items: list[ComplianceControlResponse]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+class ComplianceControlCategoryListResponse(BaseModel):
+    items: list[ComplianceControlCategoryResponse]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+class ComplianceControlRequirementMappingListResponse(BaseModel):
+    items: list[ComplianceControlRequirementMappingResponse]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+class ComplianceRequirementCoverageListResponse(BaseModel):
+    items: list[ComplianceRequirementCoverageItem]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+# --- RF-06 filters -------------------------------------------------------------
+
+
+class ComplianceControlFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    category_id: UUID | None = None
+    status: ComplianceControlStatus | None = None
+    control_type: ComplianceControlType | None = None
+    implementation_type: ComplianceControlImplementationType | None = None
+    frequency: ComplianceControlFrequency | None = None
+    owner: str | None = Field(default=None, max_length=MAX_NAME)
+    framework_id: UUID | None = None
+    search: str | None = Field(default=None, max_length=MAX_SEARCH)
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
+
+    @field_validator("status", "control_type", "implementation_type", "frequency", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+
+class ComplianceControlCategoryFilter(BaseModel):
+    """Pagination and sort only: spec §28 defines no category text
+    filters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
+
+
+class ComplianceControlRequirementMappingFilter(BaseModel):
+    """Control-centric mapping list (spec §31): mappings of one control,
+    optionally narrowed by framework."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    framework_id: UUID | None = None
+    framework_version_id: UUID | None = None
+    mapping_type: ComplianceControlMappingType | None = None
+    coverage: ComplianceControlMappingCoverage | None = None
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
+
+    @field_validator("mapping_type", "coverage", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+
+class ComplianceRequirementControlFilter(BaseModel):
+    """Requirement-centric mapping list (spec §32): mappings of one
+    requirement — no framework fields, because a requirement belongs to
+    exactly one framework version (Ruling 17)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    mapping_type: ComplianceControlMappingType | None = None
+    coverage: ComplianceControlMappingCoverage | None = None
+    sort_by: str = "created_at"
+    sort_order: str = "desc"
+
+    @field_validator("mapping_type", "coverage", mode="before")
+    @classmethod
+    def _lower_enums(cls, value: object) -> object:
+        return _lower_enum(value)
+
+
+class ComplianceRequirementCoverageFilter(BaseModel):
+    """Requirement coverage rollup (spec §33). ``coverage`` is a plain
+    string validated against the three rollup values; an unknown value
+    raises a schema ``ValidationError`` (the route surfaces it as 400
+    ``COMPLIANCE_QUERY_INVALID``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    framework_id: UUID | None = None
+    framework_version_id: UUID | None = None
+    coverage: str | None = None
+    sort_by: str = "code"
+    sort_order: str = "asc"
+
+    @field_validator("coverage", mode="before")
+    @classmethod
+    def _validate_coverage(cls, value: object) -> object:
+        value = _lower_enum(value)
+        if value is not None and value not in ("unmapped", "partial", "full"):
+            raise ValueError("coverage must be one of: unmapped, partial, full")
+        return value

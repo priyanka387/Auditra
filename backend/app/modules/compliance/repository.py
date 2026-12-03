@@ -14,11 +14,14 @@ from collections.abc import Sequence
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, distinct, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.compliance.enums import (
+    ComplianceControlMappingCoverage,
+    ComplianceControlMappingType,
+    ComplianceControlStatus,
     ComplianceFrameworkStatus,
     ComplianceFrameworkVersionStatus,
     ComplianceRequirementApplicability,
@@ -26,6 +29,9 @@ from app.modules.compliance.enums import (
 )
 from app.modules.compliance.errors import (
     ComplianceError,
+    DuplicateComplianceControlCategoryError,
+    DuplicateComplianceControlError,
+    DuplicateComplianceControlRequirementMappingError,
     DuplicateComplianceFrameworkError,
     DuplicateComplianceFrameworkVersionError,
     DuplicateComplianceRequirementError,
@@ -33,14 +39,22 @@ from app.modules.compliance.errors import (
     InvalidComplianceQueryError,
 )
 from app.modules.compliance.models import (
+    ComplianceControl,
+    ComplianceControlCategory,
+    ComplianceControlRequirementMapping,
     ComplianceFramework,
     ComplianceFrameworkVersion,
     ComplianceRequirement,
     ComplianceRequirementSection,
 )
 from app.modules.compliance.schemas import (
+    ComplianceControlCategoryFilter,
+    ComplianceControlFilter,
+    ComplianceControlRequirementMappingFilter,
     ComplianceFrameworkFilter,
     ComplianceFrameworkVersionFilter,
+    ComplianceRequirementControlFilter,
+    ComplianceRequirementCoverageFilter,
     ComplianceRequirementFilter,
     ComplianceRequirementSectionFilter,
 )
@@ -320,9 +334,7 @@ def list_versions(
 ) -> tuple[list[ComplianceFrameworkVersion], int]:
     conditions = _version_conditions(tenant_id, framework_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceFrameworkVersion).where(*conditions)
-        )
+        db.scalar(select(func.count()).select_from(ComplianceFrameworkVersion).where(*conditions))
         or 0
     )
 
@@ -471,9 +483,7 @@ def list_sections(
     with the id as a deterministic tiebreak (Ruling 15)."""
     conditions = _section_conditions(tenant_id, framework_version_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceRequirementSection).where(*conditions)
-        )
+        db.scalar(select(func.count()).select_from(ComplianceRequirementSection).where(*conditions))
         or 0
     )
     items = list(
@@ -604,9 +614,7 @@ def _requirement_conditions(
     if filters.status is not None:
         conditions.append(ComplianceRequirement.status == filters.status.value)
     if filters.applicability is not None:
-        conditions.append(
-            ComplianceRequirement.applicability == filters.applicability.value
-        )
+        conditions.append(ComplianceRequirement.applicability == filters.applicability.value)
     if filters.priority is not None:
         conditions.append(ComplianceRequirement.priority == filters.priority.value)
     if filters.code is not None:
@@ -631,10 +639,7 @@ def list_requirements(
 ) -> tuple[list[ComplianceRequirement], int]:
     conditions = _requirement_conditions(tenant_id, framework_version_id, filters)
     total = (
-        db.scalar(
-            select(func.count()).select_from(ComplianceRequirement).where(*conditions)
-        )
-        or 0
+        db.scalar(select(func.count()).select_from(ComplianceRequirement).where(*conditions)) or 0
     )
 
     sort_column = REQUIREMENT_SORT_COLUMNS.get(filters.sort_by)
@@ -699,8 +704,7 @@ def count_active_versions(db: Session, tenant_id: UUID) -> int:
             .select_from(ComplianceFrameworkVersion)
             .where(
                 ComplianceFrameworkVersion.tenant_id == tenant_id,
-                ComplianceFrameworkVersion.status
-                == ComplianceFrameworkVersionStatus.ACTIVE.value,
+                ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
             )
         )
         or 0
@@ -727,9 +731,876 @@ def requirement_applicability_distribution(db: Session, tenant_id: UUID) -> dict
         .where(
             ComplianceRequirement.tenant_id == tenant_id,
             ComplianceFrameworkVersion.tenant_id == tenant_id,
-            ComplianceFrameworkVersion.status
-            == ComplianceFrameworkVersionStatus.ACTIVE.value,
+            ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
         )
         .group_by(ComplianceRequirement.applicability)
     ).all()
     return {applicability: int(total) for applicability, total in rows}
+
+
+# --- RF-06 control categories ------------------------------------------------
+
+
+CATEGORY_SORT_COLUMNS = {
+    "created_at": ComplianceControlCategory.created_at,
+    "updated_at": ComplianceControlCategory.updated_at,
+    "name": ComplianceControlCategory.name,
+    "code": ComplianceControlCategory.code,
+}
+
+
+def create_control_category(db: Session, **fields) -> ComplianceControlCategory:
+    category = ComplianceControlCategory(**fields)
+    db.add(category)
+    return category
+
+
+def get_control_category(
+    db: Session, tenant_id: UUID, category_id: UUID
+) -> ComplianceControlCategory | None:
+    return db.scalar(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.id == category_id,
+        )
+    )
+
+
+def find_control_category_by_code(
+    db: Session, tenant_id: UUID, code: str
+) -> ComplianceControlCategory | None:
+    """Exact-match lookup on the normalized code (Ruling 5)."""
+    return db.scalar(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.code == code,
+        )
+    )
+
+
+def list_control_categories(
+    db: Session, tenant_id: UUID, filters: ComplianceControlCategoryFilter
+) -> tuple[list[ComplianceControlCategory], int]:
+    conditions = [ComplianceControlCategory.tenant_id == tenant_id]
+    total = (
+        db.scalar(select(func.count()).select_from(ComplianceControlCategory).where(*conditions))
+        or 0
+    )
+
+    sort_column = CATEGORY_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceControlCategory)
+            .where(*conditions)
+            .order_by(ordering, ComplianceControlCategory.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def count_category_controls(db: Session, tenant_id: UUID, category_id: UUID) -> int:
+    """Controls directly attached to the category, across all statuses."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceControl)
+            .where(
+                ComplianceControl.tenant_id == tenant_id,
+                ComplianceControl.category_id == category_id,
+            )
+        )
+        or 0
+    )
+
+
+def category_control_counts(
+    db: Session, tenant_id: UUID, category_ids: Sequence[UUID]
+) -> dict[UUID, int]:
+    """One GROUP BY for a whole page of category control counts (§44).
+
+    Categories without controls are absent; callers fill in the zero.
+    """
+    wanted = set(category_ids)
+    if not wanted:
+        return {}
+    rows = db.execute(
+        select(ComplianceControl.category_id, func.count(ComplianceControl.id))
+        .where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.category_id.in_(wanted),
+        )
+        .group_by(ComplianceControl.category_id)
+    ).all()
+    return {category_id: int(count) for category_id, count in rows}
+
+
+def delete_control_category(db: Session, category: ComplianceControlCategory) -> None:
+    db.delete(category)
+
+
+def commit_control_category(db: Session) -> None:
+    """Persist a category mutation.
+
+    The ``(tenant_id, code)`` unique index rejects a second category when
+    two requests race past the service's pre-check — that is the
+    invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_control_categories_tenant_code" in str(exc.orig):
+            raise DuplicateComplianceControlCategoryError(
+                "control category code already exists"
+            ) from None
+        raise ComplianceError("control category could not be saved") from exc
+
+
+# --- RF-06 controls -----------------------------------------------------------
+
+
+CONTROL_SORT_COLUMNS = {
+    "created_at": ComplianceControl.created_at,
+    "updated_at": ComplianceControl.updated_at,
+    "name": ComplianceControl.name,
+    "code": ComplianceControl.code,
+}
+
+
+def create_control(db: Session, **fields) -> ComplianceControl:
+    control = ComplianceControl(**fields)
+    db.add(control)
+    return control
+
+
+def get_control(db: Session, tenant_id: UUID, control_id: UUID) -> ComplianceControl | None:
+    return db.scalar(
+        select(ComplianceControl).where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.id == control_id,
+        )
+    )
+
+
+def find_control_by_code(db: Session, tenant_id: UUID, code: str) -> ComplianceControl | None:
+    """Exact-match lookup on the normalized code (Ruling 5)."""
+    return db.scalar(
+        select(ComplianceControl).where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.code == code,
+        )
+    )
+
+
+def _control_conditions(tenant_id: UUID, filters: ComplianceControlFilter) -> list:
+    conditions = [ComplianceControl.tenant_id == tenant_id]
+    if filters.category_id is not None:
+        conditions.append(ComplianceControl.category_id == filters.category_id)
+    if filters.status is not None:
+        conditions.append(ComplianceControl.status == filters.status.value)
+    if filters.control_type is not None:
+        conditions.append(ComplianceControl.control_type == filters.control_type.value)
+    if filters.implementation_type is not None:
+        conditions.append(
+            ComplianceControl.implementation_type == filters.implementation_type.value
+        )
+    if filters.frequency is not None:
+        conditions.append(ComplianceControl.frequency == filters.frequency.value)
+    if filters.owner is not None:
+        # Owner is a free-text label: exact match, case-sensitive.
+        conditions.append(ComplianceControl.owner == filters.owner)
+    if filters.search is not None:
+        term = f"%{filters.search}%"
+        conditions.append(
+            or_(
+                ComplianceControl.code.ilike(term),
+                ComplianceControl.name.ilike(term),
+                ComplianceControl.objective.ilike(term),
+                ComplianceControl.description.ilike(term),
+            )
+        )
+    if filters.framework_id is not None:
+        # A control "belongs to" a framework through any of its mappings
+        # (Ruling 17): EXISTS over mappings → requirements → versions.
+        conditions.append(
+            exists(
+                select(ComplianceControlRequirementMapping.id)
+                .join(
+                    ComplianceRequirement,
+                    ComplianceControlRequirementMapping.requirement_id == ComplianceRequirement.id,
+                )
+                .join(
+                    ComplianceFrameworkVersion,
+                    ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+                )
+                .where(
+                    ComplianceControlRequirementMapping.control_id == ComplianceControl.id,
+                    ComplianceControlRequirementMapping.tenant_id == tenant_id,
+                    ComplianceFrameworkVersion.framework_id == filters.framework_id,
+                )
+            )
+        )
+    return conditions
+
+
+def list_controls(
+    db: Session, tenant_id: UUID, filters: ComplianceControlFilter
+) -> tuple[list[ComplianceControl], int]:
+    conditions = _control_conditions(tenant_id, filters)
+    total = db.scalar(select(func.count()).select_from(ComplianceControl).where(*conditions)) or 0
+
+    sort_column = CONTROL_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+    items = list(
+        db.scalars(
+            select(ComplianceControl)
+            .where(*conditions)
+            .order_by(ordering, ComplianceControl.id)
+            .offset((filters.page - 1) * filters.page_size)
+            .limit(filters.page_size)
+        )
+    )
+    return items, total
+
+
+def control_categories_for(
+    db: Session, tenant_id: UUID, category_ids: Sequence[UUID]
+) -> dict[UUID, ComplianceControlCategory]:
+    """One query per page for the list labels (spec §35)."""
+    wanted = set(category_ids)
+    if not wanted:
+        return {}
+    rows = db.scalars(
+        select(ComplianceControlCategory).where(
+            ComplianceControlCategory.tenant_id == tenant_id,
+            ComplianceControlCategory.id.in_(wanted),
+        )
+    ).all()
+    return {category.id: category for category in rows}
+
+
+def commit_control(db: Session) -> None:
+    """Persist a control mutation.
+
+    The ``(tenant_id, code)`` unique index rejects a second control when
+    two requests race past the service's pre-check — that is the
+    invariant working, so it maps to 409. Any other integrity failure
+    means a referenced row vanished; roll back rather than keep a
+    half-applied change.
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_controls_tenant_code" in str(exc.orig):
+            raise DuplicateComplianceControlError("control code already exists") from None
+        raise ComplianceError("control could not be saved") from exc
+
+
+# --- control ↔ requirement mappings (RF-06 Task 6) ----------------------------
+
+# Mapping lists are audit ordered: when the link was made and when it last
+# moved — nothing user-authored to scan by.
+MAPPING_SORT_COLUMNS = {
+    "created_at": ComplianceControlRequirementMapping.created_at,
+    "updated_at": ComplianceControlRequirementMapping.updated_at,
+}
+
+
+def create_control_requirement_mapping(
+    db: Session, **fields
+) -> ComplianceControlRequirementMapping:
+    mapping = ComplianceControlRequirementMapping(**fields)
+    db.add(mapping)
+    return mapping
+
+
+def get_control_requirement_mapping(
+    db: Session, tenant_id: UUID, mapping_id: UUID
+) -> ComplianceControlRequirementMapping | None:
+    return db.scalar(
+        select(ComplianceControlRequirementMapping).where(
+            ComplianceControlRequirementMapping.tenant_id == tenant_id,
+            ComplianceControlRequirementMapping.id == mapping_id,
+        )
+    )
+
+
+def find_control_requirement_mapping(
+    db: Session,
+    tenant_id: UUID,
+    control_id: UUID,
+    requirement_id: UUID,
+) -> ComplianceControlRequirementMapping | None:
+    """Exact lookup on the pair the unique index protects (Ruling 5:
+    the pre-check exists for the error message, the index for the race)."""
+    return db.scalar(
+        select(ComplianceControlRequirementMapping).where(
+            ComplianceControlRequirementMapping.tenant_id == tenant_id,
+            ComplianceControlRequirementMapping.control_id == control_id,
+            ComplianceControlRequirementMapping.requirement_id == requirement_id,
+        )
+    )
+
+
+def _control_mapping_labels(stmt):
+    """Control-centric page: mapping rows joined to the requirement,
+    its version and its framework so the route can render labels
+    without N+1 lookups (RF-05 label pattern)."""
+    return (
+        stmt.join(
+            ComplianceRequirement,
+            ComplianceControlRequirementMapping.requirement_id == ComplianceRequirement.id,
+        )
+        .join(
+            ComplianceFrameworkVersion,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .join(
+            ComplianceFramework,
+            ComplianceFrameworkVersion.framework_id == ComplianceFramework.id,
+        )
+    )
+
+
+def _control_mapping_conditions(
+    tenant_id: UUID,
+    control_id: UUID,
+    filters: ComplianceControlRequirementMappingFilter,
+) -> list:
+    mapping = ComplianceControlRequirementMapping
+    conditions = [mapping.tenant_id == tenant_id, mapping.control_id == control_id]
+    if filters.mapping_type is not None:
+        conditions.append(mapping.mapping_type == filters.mapping_type.value)
+    if filters.coverage is not None:
+        conditions.append(mapping.coverage == filters.coverage.value)
+    # Framework narrowing runs on the joined version (Ruling 17): a
+    # mapping inherits its framework through the requirement.
+    if filters.framework_id is not None:
+        conditions.append(ComplianceFramework.id == filters.framework_id)
+    if filters.framework_version_id is not None:
+        conditions.append(
+            ComplianceFrameworkVersion.id == filters.framework_version_id
+        )
+    return conditions
+
+
+def list_control_mappings(
+    db: Session,
+    tenant_id: UUID,
+    control_id: UUID,
+    filters: ComplianceControlRequirementMappingFilter,
+) -> tuple[list, int]:
+    mapping = ComplianceControlRequirementMapping
+    conditions = _control_mapping_conditions(tenant_id, control_id, filters)
+    total = (
+        db.scalar(
+            _control_mapping_labels(select(func.count()).select_from(mapping)).where(
+                *conditions
+            )
+        )
+        or 0
+    )
+
+    sort_column = MAPPING_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+
+    # Flat labeled columns: every response field (mapping + labels) is
+    # one attribute on the row, so the route validates with
+    # ``from_attributes=True`` straight off this result.
+    stmt = _control_mapping_labels(
+        select(
+            mapping.id,
+            mapping.tenant_id,
+            mapping.control_id,
+            mapping.requirement_id,
+            mapping.mapping_type,
+            mapping.coverage,
+            mapping.rationale,
+            mapping.created_by,
+            mapping.created_at,
+            mapping.updated_at,
+            ComplianceRequirement.code.label("requirement_code"),
+            ComplianceRequirement.title.label("requirement_title"),
+            ComplianceRequirement.status.label("requirement_status"),
+            ComplianceFramework.id.label("framework_id"),
+            ComplianceFramework.code.label("framework_code"),
+            ComplianceFramework.name.label("framework_name"),
+            ComplianceFrameworkVersion.version.label("framework_version"),
+        )
+    ).where(*conditions)
+    rows = db.execute(
+        stmt.order_by(ordering, mapping.id)
+        .offset((filters.page - 1) * filters.page_size)
+        .limit(filters.page_size)
+    ).all()
+    return list(rows), total
+
+
+def list_requirement_mappings(
+    db: Session,
+    tenant_id: UUID,
+    requirement_id: UUID,
+    filters: ComplianceRequirementControlFilter,
+) -> tuple[list, int]:
+    """Requirement-centric page (Ruling 17): control labels only — no
+    framework filters exist on this filter model at all."""
+    mapping = ComplianceControlRequirementMapping
+    conditions = [mapping.tenant_id == tenant_id, mapping.requirement_id == requirement_id]
+    if filters.mapping_type is not None:
+        conditions.append(mapping.mapping_type == filters.mapping_type.value)
+    if filters.coverage is not None:
+        conditions.append(mapping.coverage == filters.coverage.value)
+    total = (
+        db.scalar(
+            select(func.count())
+            .select_from(mapping)
+            .join(
+                ComplianceControl,
+                mapping.control_id == ComplianceControl.id,
+            )
+            .where(*conditions)
+        )
+        or 0
+    )
+
+    sort_column = MAPPING_SORT_COLUMNS.get(filters.sort_by)
+    if sort_column is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+
+    stmt = (
+        select(
+            mapping.id,
+            mapping.tenant_id,
+            mapping.control_id,
+            mapping.requirement_id,
+            mapping.mapping_type,
+            mapping.coverage,
+            mapping.rationale,
+            mapping.created_by,
+            mapping.created_at,
+            mapping.updated_at,
+            ComplianceControl.code.label("control_code"),
+            ComplianceControl.name.label("control_name"),
+            ComplianceControl.control_type.label("control_type"),
+            ComplianceControl.status.label("control_status"),
+            ComplianceControl.owner.label("control_owner"),
+        )
+        .join(
+            ComplianceControl,
+            mapping.control_id == ComplianceControl.id,
+        )
+        .where(*conditions)
+    )
+    rows = db.execute(
+        stmt.order_by(ordering, mapping.id)
+        .offset((filters.page - 1) * filters.page_size)
+        .limit(filters.page_size)
+    ).all()
+    return list(rows), total
+
+
+def delete_control_requirement_mapping(
+    db: Session, mapping: ComplianceControlRequirementMapping
+) -> None:
+    db.delete(mapping)
+
+
+def commit_control_requirement_mapping(db: Session) -> None:
+    """Persist a mapping mutation.
+
+    The ``(tenant_id, control_id, requirement_id)`` unique index rejects
+    a second mapping of the same pair when two requests race past the
+    service's pre-check — that is the invariant working, so it maps to
+    409. Any other integrity failure means a referenced row vanished;
+    roll back rather than keep a half-applied change (a delete's stray
+    IntegrityError lands here as the generic 400 too).
+    """
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if "uq_compliance_control_requirement_mappings_tenant_ctrl_req" in str(exc.orig):
+            raise DuplicateComplianceControlRequirementMappingError(
+                "control is already mapped to this requirement"
+            ) from None
+        raise ComplianceError("control requirement mapping could not be saved") from exc
+
+
+# --- coverage queries (RF-06 Task 7) -----------------------------------------
+
+# The coverage view sorts by the requirement's own code or creation time;
+# both ride the derived table under these labels.
+REQUIREMENT_COVERAGE_SORT_COLUMNS = {
+    "code": "requirement_code",
+    "created_at": "created_at",
+}
+
+
+def requirement_mapping_counts(
+    db: Session, tenant_id: UUID, requirement_ids: Sequence[UUID]
+) -> dict[UUID, dict[str, int]]:
+    """Mapping aggregates per requirement (spec §25).
+
+    One GROUP BY query for a whole page — never one query per
+    requirement. Requirements with no mappings are absent; callers fill
+    in the all-zero entry.
+    """
+    if not requirement_ids:
+        return {}
+    mapping = ComplianceControlRequirementMapping
+    rows = db.execute(
+        select(
+            mapping.requirement_id,
+            func.count(mapping.id),
+            func.count(mapping.id).filter(
+                mapping.mapping_type == ComplianceControlMappingType.PRIMARY.value
+            ),
+            func.count(mapping.id).filter(
+                mapping.mapping_type == ComplianceControlMappingType.SUPPORTING.value
+            ),
+            func.count(mapping.id).filter(
+                mapping.coverage == ComplianceControlMappingCoverage.FULL.value
+            ),
+            func.count(mapping.id).filter(
+                mapping.coverage == ComplianceControlMappingCoverage.PARTIAL.value
+            ),
+        )
+        .where(
+            mapping.tenant_id == tenant_id,
+            mapping.requirement_id.in_(tuple(requirement_ids)),
+        )
+        .group_by(mapping.requirement_id)
+    ).all()
+    return {
+        requirement_id: {
+            "total": int(total),
+            "primary": int(primary),
+            "supporting": int(supporting),
+            "full": int(full),
+            "partial": int(partial),
+        }
+        for requirement_id, total, primary, supporting, full, partial in rows
+    }
+
+
+def control_coverage_counts(
+    db: Session, tenant_id: UUID, control_ids: Sequence[UUID]
+) -> dict[UUID, dict[str, int]]:
+    """§27 control summary: mapped requirements, their split, and the
+    distinct frameworks reached (spec §27).
+
+    One LEFT-joined GROUP BY for the whole page — a control with no
+    mappings still appears, with zeros. ``frameworks`` counts distinct
+    ``framework_version.framework_id`` over the mapped requirements.
+    """
+    if not control_ids:
+        return {}
+    mapping = ComplianceControlRequirementMapping
+    rows = db.execute(
+        select(
+            ComplianceControl.id,
+            func.count(mapping.id),
+            func.count(mapping.id).filter(
+                mapping.mapping_type == ComplianceControlMappingType.PRIMARY.value
+            ),
+            func.count(mapping.id).filter(
+                mapping.mapping_type == ComplianceControlMappingType.SUPPORTING.value
+            ),
+            func.count(distinct(ComplianceFrameworkVersion.framework_id)),
+        )
+        .select_from(ComplianceControl)
+        .outerjoin(
+            mapping,
+            and_(
+                mapping.control_id == ComplianceControl.id,
+                mapping.tenant_id == tenant_id,
+            ),
+        )
+        .outerjoin(
+            ComplianceRequirement,
+            ComplianceRequirement.id == mapping.requirement_id,
+        )
+        .outerjoin(
+            ComplianceFrameworkVersion,
+            ComplianceFrameworkVersion.id == ComplianceRequirement.framework_version_id,
+        )
+        .where(
+            ComplianceControl.tenant_id == tenant_id,
+            ComplianceControl.id.in_(tuple(control_ids)),
+        )
+        .group_by(ComplianceControl.id)
+    ).all()
+    return {
+        control_id: {
+            "mapped": int(mapped),
+            "primary": int(primary),
+            "supporting": int(supporting),
+            "frameworks": int(frameworks),
+        }
+        for control_id, mapped, primary, supporting, frameworks in rows
+    }
+
+
+def framework_mapping_counts(
+    db: Session, tenant_id: UUID, framework_ids: Sequence[UUID]
+) -> dict[UUID, dict[str, int]]:
+    """§26 mapped/unmapped requirements per framework, scoped to
+    **active** versions (Ruling 14; Ruling 13: unmapped = zero mapping
+    rows).
+
+    Requirements with several mappings count once via ``COUNT(DISTINCT
+    ...)``; every requested framework gets an entry — absent ones stay
+    all-zero.
+    """
+    if not framework_ids:
+        return {}
+    mapping = ComplianceControlRequirementMapping
+    rows = db.execute(
+        select(
+            ComplianceFrameworkVersion.framework_id,
+            func.count(distinct(ComplianceRequirement.id)),
+            func.count(distinct(ComplianceRequirement.id)).filter(mapping.id.is_not(None)),
+        )
+        .select_from(ComplianceFrameworkVersion)
+        .join(
+            ComplianceRequirement,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .outerjoin(
+            mapping,
+            and_(
+                mapping.requirement_id == ComplianceRequirement.id,
+                mapping.tenant_id == tenant_id,
+            ),
+        )
+        .where(
+            ComplianceFrameworkVersion.tenant_id == tenant_id,
+            ComplianceFrameworkVersion.framework_id.in_(tuple(framework_ids)),
+            ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
+            ComplianceRequirement.tenant_id == tenant_id,
+        )
+        .group_by(ComplianceFrameworkVersion.framework_id)
+    ).all()
+    counts: dict[UUID, dict[str, int]] = {
+        framework_id: {
+            "total": int(total),
+            "mapped": int(mapped),
+            "unmapped": int(total) - int(mapped),
+        }
+        for framework_id, total, mapped in rows
+    }
+    for framework_id in framework_ids:
+        counts.setdefault(framework_id, {"total": 0, "mapped": 0, "unmapped": 0})
+    return counts
+
+
+def _requirement_coverage_derived(tenant_id: UUID, scope: list):
+    """The grouped requirement-coverage derivation shared by the view
+    (spec §36) and the overview metrics (spec §37).
+
+    One row per requirement: its labels, the mapping aggregates, and the
+    Ruling 12 rollup computed *over* those aggregates. Callers filter,
+    count and page on the returned subquery — never in Python, so
+    pagination stays honest.
+    """
+    mapping = ComplianceControlRequirementMapping
+    total = func.count(mapping.id)
+    primary = func.count(mapping.id).filter(
+        mapping.mapping_type == ComplianceControlMappingType.PRIMARY.value
+    )
+    supporting = func.count(mapping.id).filter(
+        mapping.mapping_type == ComplianceControlMappingType.SUPPORTING.value
+    )
+    partial = func.count(mapping.id).filter(
+        mapping.coverage == ComplianceControlMappingCoverage.PARTIAL.value
+    )
+    # Ruling 12: no mappings → unmapped; a primary and no partial →
+    # full; anything else (supporting-only or any partial) → partial.
+    rollup = case(
+        (total == 0, "unmapped"),
+        (and_(primary >= 1, partial == 0), "full"),
+        else_="partial",
+    )
+    stmt = (
+        select(
+            ComplianceRequirement.id.label("requirement_id"),
+            ComplianceRequirement.code.label("requirement_code"),
+            ComplianceRequirement.title.label("requirement_title"),
+            ComplianceRequirement.status.label("requirement_status"),
+            # Ruling 17 whitelists created_at as a sort key, so the
+            # derived table has to carry it (the view sorts on labels).
+            ComplianceRequirement.created_at.label("created_at"),
+            ComplianceFramework.id.label("framework_id"),
+            ComplianceFramework.code.label("framework_code"),
+            ComplianceFramework.name.label("framework_name"),
+            ComplianceFrameworkVersion.version.label("framework_version"),
+            total.label("mapped_controls"),
+            primary.label("primary_controls"),
+            supporting.label("supporting_controls"),
+            rollup.label("coverage"),
+        )
+        .select_from(ComplianceRequirement)
+        .join(
+            ComplianceFrameworkVersion,
+            ComplianceRequirement.framework_version_id == ComplianceFrameworkVersion.id,
+        )
+        .join(
+            ComplianceFramework,
+            ComplianceFrameworkVersion.framework_id == ComplianceFramework.id,
+        )
+        .outerjoin(
+            mapping,
+            and_(
+                mapping.requirement_id == ComplianceRequirement.id,
+                mapping.tenant_id == tenant_id,
+            ),
+        )
+        .where(*scope)
+        .group_by(
+            ComplianceRequirement.id,
+            ComplianceRequirement.code,
+            ComplianceRequirement.title,
+            ComplianceRequirement.status,
+            ComplianceRequirement.created_at,
+            ComplianceFramework.id,
+            ComplianceFramework.code,
+            ComplianceFramework.name,
+            ComplianceFrameworkVersion.version,
+        )
+    )
+    return stmt.subquery()
+
+
+def _coverage_scope(tenant_id: UUID, filters: ComplianceRequirementCoverageFilter) -> list:
+    """Active versions by default; an explicit version asks for that
+    edition regardless of status (Ruling 14). ``framework_id`` narrows
+    further."""
+    scope = [
+        ComplianceRequirement.tenant_id == tenant_id,
+        ComplianceFrameworkVersion.tenant_id == tenant_id,
+        ComplianceFramework.tenant_id == tenant_id,
+    ]
+    if filters.framework_version_id is not None:
+        scope.append(ComplianceFrameworkVersion.id == filters.framework_version_id)
+    else:
+        scope.append(
+            ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value
+        )
+    if filters.framework_id is not None:
+        scope.append(ComplianceFramework.id == filters.framework_id)
+    return scope
+
+
+def requirement_coverage_rows(
+    db: Session, tenant_id: UUID, filters: ComplianceRequirementCoverageFilter
+) -> tuple[list, int]:
+    """The §36 requirement coverage view: labels, counts and rollup.
+
+    The ``coverage`` filter, the total and the page all apply to the
+    same derived table, so ``total`` always matches the filtered set.
+    """
+    derived = _requirement_coverage_derived(tenant_id, _coverage_scope(tenant_id, filters))
+    conditions = []
+    if filters.coverage is not None:
+        conditions.append(derived.c.coverage == filters.coverage)
+    total = db.scalar(select(func.count()).select_from(derived).where(*conditions)) or 0
+
+    sort_label = REQUIREMENT_COVERAGE_SORT_COLUMNS.get(filters.sort_by)
+    if sort_label is None:
+        raise InvalidComplianceQueryError(f"unsupported sort field '{filters.sort_by}'")
+    sort_column = derived.c[sort_label]
+    ordering = sort_column.desc() if filters.sort_order == "desc" else sort_column.asc()
+
+    rows = db.execute(
+        select(derived)
+        .where(*conditions)
+        .order_by(ordering, derived.c.requirement_id)
+        .offset((filters.page - 1) * filters.page_size)
+        .limit(filters.page_size)
+    ).all()
+    return list(rows), total
+
+
+def coverage_metrics(db: Session, tenant_id: UUID) -> dict[str, int]:
+    """The six RF-06 overview numbers (spec §37, Ruling 15).
+
+    Controls are plain tenant counts; the requirement side scopes to
+    **active versions** so ``mapped + unmapped`` equals RF-05's
+    ``total_requirements`` on the same payload (Ruling 14).
+    """
+    mapping = ComplianceControlRequirementMapping
+    total_controls = (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceControl)
+            .where(ComplianceControl.tenant_id == tenant_id)
+        )
+        or 0
+    )
+    active_controls = (
+        db.scalar(
+            select(func.count())
+            .select_from(ComplianceControl)
+            .where(
+                ComplianceControl.tenant_id == tenant_id,
+                ComplianceControl.status == ComplianceControlStatus.ACTIVE.value,
+            )
+        )
+        or 0
+    )
+    controls_without_mappings = (
+        db.scalar(
+            select(func.count())
+            .select_from(
+                select(ComplianceControl.id)
+                .outerjoin(
+                    mapping,
+                    and_(
+                        mapping.control_id == ComplianceControl.id,
+                        mapping.tenant_id == tenant_id,
+                    ),
+                )
+                .where(ComplianceControl.tenant_id == tenant_id)
+                .group_by(ComplianceControl.id)
+                .having(func.count(mapping.id) == 0)
+                .subquery()
+            )
+        )
+        or 0
+    )
+
+    scope = [
+        ComplianceRequirement.tenant_id == tenant_id,
+        ComplianceFrameworkVersion.tenant_id == tenant_id,
+        ComplianceFramework.tenant_id == tenant_id,
+        ComplianceFrameworkVersion.status == ComplianceFrameworkVersionStatus.ACTIVE.value,
+    ]
+    derived = _requirement_coverage_derived(tenant_id, scope)
+    unmapped, partial, full = db.execute(
+        select(
+            func.count().filter(derived.c.coverage == "unmapped"),
+            func.count().filter(derived.c.coverage == "partial"),
+            func.count().filter(derived.c.coverage == "full"),
+        ).select_from(derived)
+    ).one()
+    return {
+        "total_controls": int(total_controls),
+        "active_controls": int(active_controls),
+        "controls_without_mappings": int(controls_without_mappings),
+        "mapped_requirements": int(partial) + int(full),
+        "unmapped_requirements": int(unmapped),
+        "partially_covered_requirements": int(partial),
+    }
